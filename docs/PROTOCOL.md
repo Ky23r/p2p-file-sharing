@@ -222,20 +222,20 @@ After login, the client republishes readable files saved in its catalog.
 
 ### Control connection
 
-| Response code | Condition | Notes |
-| --- | --- | --- |
-| `200` | The request succeeds. This includes an empty `SEARCH`, a repeated `SHARE`, and an `UNSHARE` for an absent listing. | Any data that follows depends on the command. |
-| `400` | The request is malformed, unsupported, or too long, or it violates a protocol rule such as sending a second `HELLO` or using the wrong ID. | Correct the request before retrying. Oversized lines close the connection. |
-| `401` | The command requires login, or the supplied login credentials are incorrect. | Unknown usernames and wrong passwords get the same reply. |
-| `409` | The username is already registered, or a logged-in client sends `REGISTER` or `LOGIN`. | Use another username or log out, depending on the command. |
-| `500` | An internal error occurs while processing an account, `SHARE`, or `SEARCH` request. | The control connection stays open. |
-| `503` | The server cannot set up a new control session and closes the connection. | Retry on a new connection. |
+| Response code | Condition |
+| --- | --- |
+| `200` | The request succeeds. This includes an empty `SEARCH`, a repeated `SHARE`, and an `UNSHARE` for an absent listing. |
+| `400` | The request is malformed, unsupported, or too long, or it violates a protocol rule such as sending a second `HELLO` or using the wrong ID. |
+| `401` | The command requires login, or the supplied login credentials are incorrect. |
+| `409` | The username is already registered, or a logged-in client sends `REGISTER` or `LOGIN`. |
+| `500` | An internal error occurs while processing an account, `SHARE`, or `SEARCH` request. |
+| `503` | The server cannot set up a new control session and closes the connection. |
 
 ### Peer connection
 
-| Response code | Condition | Notes |
-| --- | --- | --- |
-| `200` | The uploader opens the shared file and starts sending frames. | Read until the final frame is complete. |
-| `400` | The peer receives an invalid `GET`, an unsupported command, or an oversized request line. | The peer closes the connection before sending file data. |
-| `404` | The file has been unshared, is missing, or is inaccessible. | Try another peer in the search results. |
-| `503` | A temporary error prevents the uploader from opening the source. | Retry later or choose another peer. |
+| Response code | Condition |
+| --- | --- |
+| `200` | The uploader opens the shared file and starts sending frames. |
+| `400` | The peer receives an invalid `GET`, an unsupported command, or an oversized request line. |
+| `404` | The file has been unshared, is missing, or is inaccessible. |
+| `503` | A temporary error prevents the uploader from opening the source. |

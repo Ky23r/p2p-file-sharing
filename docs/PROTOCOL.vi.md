@@ -229,20 +229,20 @@ Sau khi đăng nhập, client đăng ký chia sẻ lại các file vẫn đọc 
 
 ### Control connection
 
-| Response code | Tình huống | Ghi chú |
-| --- | --- | --- |
-| `200` | Yêu cầu thành công, kể cả khi `SEARCH` không có kết quả, `SHARE` được gửi lại hoặc mục cần `UNSHARE` đã được gỡ. | Dữ liệu theo sau tùy vào lệnh. |
-| `400` | Lệnh sai cú pháp, không được hỗ trợ, quá dài hoặc vi phạm quy tắc giao thức, chẳng hạn gửi lại `HELLO` hoặc dùng sai ID. | Sửa yêu cầu trước khi gửi lại. Server đóng kết nối nếu dòng quá dài. |
-| `401` | Lệnh yêu cầu đăng nhập hoặc thông tin đăng nhập không đúng. | Username không tồn tại và mật khẩu sai nhận cùng phản hồi. |
-| `409` | Username đã được đăng ký, hoặc client gửi `REGISTER` hay `LOGIN` khi đã đăng nhập. | Đổi username hoặc đăng xuất, tùy lệnh. |
-| `500` | Server gặp lỗi nội bộ khi xử lý tài khoản, `SHARE` hoặc `SEARCH`. | Control connection vẫn mở. |
-| `503` | Server không tạo được phiên điều khiển mới và đóng kết nối. | Mở kết nối mới để thử lại. |
+| Response code | Tình huống |
+| --- | --- |
+| `200` | Yêu cầu thành công, kể cả khi `SEARCH` không có kết quả, `SHARE` được gửi lại hoặc mục cần `UNSHARE` đã được gỡ. |
+| `400` | Lệnh sai cú pháp, không được hỗ trợ, quá dài hoặc vi phạm quy tắc giao thức, chẳng hạn gửi lại `HELLO` hoặc dùng sai ID. |
+| `401` | Lệnh yêu cầu đăng nhập hoặc thông tin đăng nhập không đúng. |
+| `409` | Username đã được đăng ký, hoặc client gửi `REGISTER` hay `LOGIN` khi đã đăng nhập. |
+| `500` | Server gặp lỗi nội bộ khi xử lý tài khoản, `SHARE` hoặc `SEARCH`. |
+| `503` | Server không tạo được phiên điều khiển mới và đóng kết nối. |
 
 ### Peer connection
 
-| Response code | Tình huống | Ghi chú |
-| --- | --- | --- |
-| `200` | Peer mở được file chia sẻ và bắt đầu gửi các frame. | Đọc đến khi nhận đủ frame cuối. |
-| `400` | Peer nhận `GET` không hợp lệ, lệnh không được hỗ trợ hoặc dòng yêu cầu quá dài. | Peer đóng kết nối trước khi gửi dữ liệu file. |
-| `404` | File đã bị hủy chia sẻ, không còn trên đĩa hoặc không truy cập được. | Thử peer khác trong kết quả tìm kiếm. |
-| `503` | Peer gặp lỗi tạm thời khi mở file nguồn. | Thử lại sau hoặc chọn peer khác. |
+| Response code | Tình huống |
+| --- | --- |
+| `200` | Peer mở được file chia sẻ và bắt đầu gửi các frame. |
+| `400` | Peer nhận `GET` không hợp lệ, lệnh không được hỗ trợ hoặc dòng yêu cầu quá dài. |
+| `404` | File đã bị hủy chia sẻ, không còn trên đĩa hoặc không truy cập được. |
+| `503` | Peer gặp lỗi tạm thời khi mở file nguồn. |
