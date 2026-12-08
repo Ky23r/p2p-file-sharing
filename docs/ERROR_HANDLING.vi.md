@@ -25,12 +25,14 @@ frame khi truyền file.
 | Một lần đọc từ socket chỉ nhận được một phần lệnh hoặc nhận nhiều lệnh cùng lúc | Bên nhận dùng bộ đệm để tách từng dòng kết thúc bằng CRLF. Server xử lý lệnh theo thứ tự nhận. |
 | Lệnh sai cú pháp hoặc không được hỗ trợ | Server trả `400` rồi tiếp tục nhận lệnh trên cùng kết nối. |
 | Dòng lệnh dài hơn 65.537 byte tính cả CRLF | Server cố gửi `400` rồi đóng kết nối. |
-| Kết nối ngắt giữa lệnh hoặc phản hồi, hoặc thao tác đọc/ghi bị timeout | Bên phát hiện lỗi đóng kết nối. Server giải phóng ID và xóa các mục chia sẻ của phiên. Client xóa kết quả tìm kiếm và ngừng nhận yêu cầu tải mới khi mất kết nối với server. |
+| Server gặp EOF hoặc timeout sau 30 giây không nhận thêm dữ liệu khi đang đọc dở lệnh | Server bỏ lệnh đang đọc và đóng kết nối mà không gửi response code. Server giải phóng ID và gỡ các mục chia sẻ của phiên. |
+| Phản hồi bị ngắt giữa chừng hoặc thao tác đọc/ghi bị lỗi | Bên phát hiện lỗi đóng kết nối. Server giải phóng ID và gỡ các mục chia sẻ của phiên. Client xóa kết quả tìm kiếm và ngừng nhận yêu cầu tải mới khi mất kết nối với server. |
 | Client chưa gửi lệnh mới hoặc mất mạng | Server giữ kết nối mở khi client không gửi lệnh. Nếu TCP keepalive phát hiện mất kết nối, server giải phóng ID và xóa các mục chia sẻ. |
 | Không tạo được phiên mới | Server cố gửi `503` rồi đóng kết nối vừa mở. |
-| Gửi lại `HELLO`, đăng nhập bằng thông tin hợp lệ khi chưa khai báo hoặc ID đang được dùng, hoặc gửi `SHARE` với ID không khớp sau khi đăng nhập | Server trả `400` và giữ nguyên trạng thái phiên. |
+| Gửi lại `HELLO`, đăng nhập bằng thông tin hợp lệ khi chưa gửi `HELLO`, hoặc gửi `SHARE` với ID không khớp sau khi đăng nhập | Server trả `400` và giữ nguyên trạng thái phiên. |
 | Username không tồn tại, sai mật khẩu hoặc dùng lệnh yêu cầu đăng nhập khi chưa đăng nhập | Server trả `401`. Client có thể sửa thông tin đăng nhập hoặc đăng nhập rồi gửi lại lệnh. |
 | Đăng ký username đã tồn tại, hoặc gửi `REGISTER` hay `LOGIN` khi đã đăng nhập | Server trả `409` và giữ kết nối mở. |
+| Thông tin đăng nhập đúng nhưng phiên khác đang dùng ID đã khai báo | Server trả `409 ID_IN_USE` và giữ kết nối mở. Client báo trùng ID và có thể thử lại sau khi phiên kia giải phóng ID. |
 | Lỗi nội bộ khi xử lý tài khoản, chia sẻ hoặc tìm kiếm | Server trả `500` và giữ kết nối mở. Đăng ký chỉ thành công sau khi dữ liệu tài khoản mới được đồng bộ xuống đĩa. |
 | Phản hồi từ server sai định dạng, bị thiếu hoặc không phù hợp với lệnh đã gửi | Client bỏ phản hồi, xóa lựa chọn tìm kiếm và đóng control connection. |
 
@@ -52,7 +54,8 @@ frame khi truyền file.
 | Tình huống | Cách xử lý |
 | --- | --- |
 | Yêu cầu `GET` không hợp lệ | Peer gửi file cố trả `400` rồi đóng peer connection. |
-| File đã bị hủy chia sẻ, bị xóa, không truy cập được hoặc gặp lỗi tạm thời khi mở | Peer thử trả `404` nếu file đã hủy chia sẻ, không tồn tại hoặc không truy cập được. Nếu gặp lỗi tạm thời khi mở, peer thử trả `503`. Sau đó peer đóng kết nối. |
+| File chưa từng chia sẻ, đang chờ đăng ký, đã hủy chia sẻ, không còn trên đĩa hoặc không truy cập được | Peer cố trả `404` rồi đóng peer connection. |
+| Gặp lỗi tạm thời khi mở file nguồn | Peer cố trả `503` rồi đóng peer connection. |
 | Peer từ chối kết nối, xảy ra timeout, phản hồi sai định dạng hoặc kết nối đóng trước khi nhận đủ frame cuối | Client báo tải thất bại và xóa file tạm nếu có thể. |
 | File nguồn thay đổi khi đang truyền | Peer tiếp tục đọc file đang mở đến EOF. Dữ liệu tải về có thể chứa các thay đổi diễn ra trong lúc truyền. |
 | File đích đã có hoặc gặp lỗi khi tạo, ghi, đồng bộ hay lưu file | Client báo lỗi, giữ nguyên file đích nếu đã có và xóa file tạm nếu có thể. |

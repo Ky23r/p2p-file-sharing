@@ -37,7 +37,7 @@ typedef struct {
 } file_match;
 
 enum session_result {
-    SESSION_OK, SESSION_BAD_REQUEST, SESSION_UNAUTHORIZED, SESSION_ERROR
+    SESSION_OK, SESSION_BAD_REQUEST, SESSION_UNAUTHORIZED, SESSION_ID_IN_USE, SESSION_ERROR
 };
 int session_manager_init(session_manager *manager);
 void session_manager_destroy(session_manager *manager);

@@ -304,10 +304,11 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(first.command("HELLO 10 1"), b"200")
             self.assertEqual(second.command("HELLO 10 2"), b"200")
             self.login(first)
-            self.assertEqual(second.command("LOGIN alice " + PASSWORD), b"400")
+            self.assertEqual(second.command("LOGIN alice WrongPass!"), b"401")
+            self.assertEqual(second.command("LOGIN alice " + PASSWORD), b"409 ID_IN_USE")
             self.assertEqual(first.command("LOGOUT"), b"200")
             self.login(second)
-            self.assertEqual(first.command("LOGIN alice " + PASSWORD), b"400")
+            self.assertEqual(first.command("LOGIN alice " + PASSWORD), b"409 ID_IN_USE")
             self.assertEqual(second.command("LOGOUT"), b"200")
             self.login(first)
 
@@ -322,7 +323,7 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(second.command("HELLO 99 100"), b"200")
             def claimed():
                 response = second.command("LOGIN alice " + PASSWORD)
-                self.assertIn(response, (b"200", b"400"))
+                self.assertIn(response, (b"200", b"409 ID_IN_USE"))
                 return response == b"200"
             eventually(claimed)
 
@@ -373,7 +374,7 @@ class ServerTests(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(clients)) as pool:
             results = list(pool.map(claim, clients))
         self.assertEqual(results.count(b"200"), 1)
-        self.assertEqual(results.count(b"400"), 5)
+        self.assertEqual(results.count(b"409 ID_IN_USE"), 5)
 
     def test_persistence_hashes_salts_and_permissions(self):
         server = self.start()
@@ -580,7 +581,10 @@ class ClientCoreTests(unittest.TestCase):
             self.assertEqual(peer.command(f"LOGIN alice {PASSWORD}"), b"200")
             second = self.run_client(f"login alice\n{PASSWORD}\nlogout\nquit\n")
         self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertEqual(second.stdout.splitlines(), ["Invalid request", "Login required or invalid credentials"])
+        self.assertEqual(second.stdout.splitlines(), [
+            f"Client ID {saved.strip()} is already in use. Retry later or use a different --config file.",
+            "Login required or invalid credentials",
+        ])
         self.assertEqual(self.config.read_text(), saved)
 
     def test_cli_accepts_long_account_commands_and_passwords(self):

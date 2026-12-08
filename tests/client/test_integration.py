@@ -91,6 +91,18 @@ class ClientServerIntegrationTests(unittest.TestCase):
         self.viewer.expect("Downloaded " + name)
         self.assertEqual((self.viewer.directory / name).read_bytes(), contents)
 
+    def test_id_conflict_reports_error_and_allows_retry_after_logout(self):
+        duplicate = self.client("duplicate", 20)
+        duplicate.send(f"login alice\n{PASSWORD}")
+        duplicate.expect("Client ID 20 is already in use. Retry later or use a different --config file.")
+        self.share("owner.bin", b"data")
+        self.assertEqual(self.search(self.viewer, "owner.bin"), [self.expected_row("owner.bin")])
+
+        self.owner.send("logout")
+        self.owner.expect("Logged out")
+        duplicate.login()
+        self.assertEqual((duplicate.directory / "config.txt").read_bytes(), b"20\n")
+
     def test_idle_connections_survive_while_partial_request_times_out(self):
         self.share("idle.bin", b"data")
         with self.server.connect() as stalled:

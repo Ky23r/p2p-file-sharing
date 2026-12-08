@@ -166,8 +166,10 @@ enum session_result session_login(session_manager *manager, session *client)
     enum session_result result = SESSION_OK;
     /* Login activates the stored endpoint. Logout releases the active ID
      * while retaining the endpoint for a later login on this connection. */
-    if (client->port == 0 || id_in_use(manager, client->client_id))
+    if (client->port == 0)
         result = SESSION_BAD_REQUEST;
+    else if (id_in_use(manager, client->client_id))
+        result = SESSION_ID_IN_USE;
     else
         client->authenticated = true;
     pthread_mutex_unlock(&manager->mutex);

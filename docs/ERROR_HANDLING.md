@@ -25,12 +25,14 @@ and file transfer framing.
 | A TCP read contains part of a command or multiple commands | The receiver buffers bytes and reads one complete CRLF line at a time. The server processes commands in order. |
 | Malformed or unsupported command | The server replies `400` and continues on the same connection. |
 | Control line exceeds 65,537 bytes including CRLF | The server attempts to send `400` and closes that connection. |
-| Connection ends during a command or a reply, or active I/O times out | The affected connection ends. The server releases the ID and removes the session's shares. The client clears its search results and stops serving new uploads after control failure. |
+| The server reaches EOF or the 30-second inactivity timeout while reading a partial command | The server discards the partial command and closes the connection without a reply. It releases the ID and removes the session's shares. |
+| A reply is interrupted or active socket I/O fails | The affected connection ends. The server releases the ID and removes the session's shares. The client clears its search results and stops serving new uploads after control failure. |
 | Client is idle or its network disappears | Healthy idle connections stay open. TCP keepalive detects a lost connection, after which the server releases the ID and shares. |
 | The server cannot create a control session | The server attempts to send `503` and closes the incoming connection. |
-| Repeated `HELLO`, valid credentials before `HELLO` or with an already-active ID, or a logged-in `SHARE` with a mismatched ID | The server replies `400` and preserves the existing session state. |
+| Repeated `HELLO`, valid login credentials before `HELLO`, or a logged-in `SHARE` with a mismatched ID | The server replies `400` and preserves the existing session state. |
 | Unknown account, wrong password, or a protected command sent while logged out | The server replies `401`. The client can correct the credentials or log in and retry. |
 | Duplicate username on registration, or `REGISTER` or `LOGIN` while logged in | The server replies `409` and keeps the connection open. |
+| Valid login credentials with an ID already active on another session | The server replies `409 ID_IN_USE` and keeps the connection open. The client reports the conflict and can retry after the other session releases the ID. |
 | Internal account, share, or search error | The server replies `500` and keeps the connection open. Account creation succeeds only after the new record is synced to disk. |
 | Unexpected or incomplete server reply | The client discards the reply, clears its search selection, and closes the control connection. |
 
@@ -52,7 +54,8 @@ and file transfer framing.
 | Situation | Handling |
 | --- | --- |
 | Invalid peer request | The uploader attempts to send `400` and closes the peer connection. |
-| Source is unshared, missing, or inaccessible, or cannot be opened because of a temporary error | The uploader attempts to send `404` for an unavailable file or `503` for a temporary error, then closes the peer connection. |
+| The filename has no active share (never shared, pending publication, or withdrawn), or the shared file is missing or inaccessible | The uploader attempts to send `404` and closes the peer connection. |
+| A temporary error prevents opening the source | The uploader attempts to send `503` and closes the peer connection. |
 | Peer connection is refused or times out, the reply is malformed, or the stream ends before a complete final frame | The downloader reports a failed transfer and removes its temporary file when possible. |
 | The source changes during upload | The uploader reads the open source through EOF. The downloaded content can reflect changes made while the transfer is in progress. |
 | Destination exists, or local creation, write, sync, or publication fails | The downloader reports a local file error, preserves any existing destination, and removes its temporary file when possible. |

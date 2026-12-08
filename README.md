@@ -25,6 +25,10 @@ mkdir -p downloads-a downloads-b
 ./client --peer-port 9002 --config client-b.txt --index shares-b.txt --downloads downloads-b
 ```
 
+If a login reports that the client ID is already in use, retry after the other
+client logs out or disconnects. To keep both clients running, restart one
+with a separate, unused `--config` path so it generates its own ID.
+
 On a LAN, start the server with `--bind <server-LAN-IPv4>` and start each
 workstation's client with `--server <server-LAN-IPv4>`. Allow TCP access to
 the server's control port and to each peer's listener port. Use a trusted

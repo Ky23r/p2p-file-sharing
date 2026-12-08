@@ -26,10 +26,10 @@ file mà mỗi client đang chia sẻ.
   nối. Gói thăm dò đầu tiên được gửi sau 60 giây không có lưu lượng. Các
   gói cách nhau 10 giây, tối đa ba gói không có phản hồi. Nếu kết nối đóng
   giữa dòng, bên nhận bỏ phần còn dở.
-- Username có ít nhất một ký tự và chỉ gồm chữ cái ASCII, chữ số và dấu
-  gạch dưới. Mật khẩu có ít nhất tám ký tự ASCII hiển thị được và không
-  chứa dấu cách. Thông tin đăng nhập được gửi dưới dạng plaintext trên
-  control connection. Chỉ dùng ứng dụng trong mạng tin cậy.
+- Username phân biệt hoa thường, có ít nhất một ký tự và chỉ gồm chữ cái
+  ASCII, chữ số và dấu gạch dưới. Mật khẩu có ít nhất tám ký tự ASCII
+  hiển thị được và không chứa dấu cách. Thông tin đăng nhập được gửi dưới
+  dạng plaintext trên control connection. Chỉ dùng ứng dụng trong mạng tin cậy.
 - ID client và cổng được ghi bằng số thập phân không dấu. ID nằm trong
   khoảng từ 0 đến 4.294.967.295, cổng từ 1 đến 65.535.
 - Chỉ gửi tên file, bỏ phần đường dẫn. Tên dài 1–255 byte và phân biệt hoa
@@ -51,11 +51,17 @@ khai báo. Khi đăng xuất, server giải phóng ID và xóa các mục chia s
 phiên. Client có thể dùng lại thông tin đã khai báo để đăng nhập trên
 cùng kết nối. Khi kết nối đóng, server xóa cả thông tin khai báo.
 
-Phản hồi thông thường có dạng `<code>\r\n`. Server kiểm tra cú pháp trước
-khi kiểm tra trạng thái đăng nhập. Nếu lệnh sai cú pháp hoặc không được
-hỗ trợ, server trả `400` rồi tiếp tục nhận lệnh. Nếu dòng quá dài, server
-gửi `400` nếu còn gửi được, sau đó đóng kết nối. Nếu không tạo được phiên,
-server cố gửi `503` rồi đóng kết nối.
+Phản hồi thông thường có dạng `<code>\r\n`. Nếu trùng ID khi gửi
+`LOGIN`, server trả `409 ID_IN_USE\r\n`. Phản hồi `SEARCH` thành công
+có thêm số lượng kết quả. Server kiểm tra cú pháp trước khi kiểm tra
+trạng thái đăng nhập. Nếu lệnh sai cú pháp hoặc không được hỗ trợ,
+server trả `400` rồi tiếp tục nhận lệnh. Nếu dòng quá dài, server cố gửi
+`400` rồi đóng kết nối. Nếu không tạo được phiên, server cố gửi `503`
+rồi đóng kết nối.
+
+Khi kết nối chưa có lệnh mới, server chờ byte đầu tiên của lệnh. Nếu gặp
+EOF hoặc timeout trước khi đọc hết dòng lệnh đã bắt đầu, server bỏ phần
+đã nhận và đóng kết nối mà không gửi response code.
 
 ### HELLO
 
@@ -90,8 +96,14 @@ server cố gửi `503` rồi đóng kết nối.
 | Client gửi yêu cầu hợp lệ khi đã đăng nhập. | `409` |
 | Client chưa đăng nhập và username không tồn tại hoặc mật khẩu không đúng. | `401` |
 | Thông tin đăng nhập đúng nhưng client chưa gửi `HELLO` thành công trên kết nối này. | `400` |
-| Thông tin đăng nhập đúng nhưng phiên khác đang dùng ID đã khai báo. | `400` |
+| Thông tin đăng nhập đúng nhưng phiên khác đang dùng ID đã khai báo. | `409 ID_IN_USE` |
 | Server gặp lỗi nội bộ khi xác thực. | `500` |
+
+Nhiều client có thể đăng nhập cùng một tài khoản nếu mỗi client có ID
+riêng. Sau khi nhận `409 ID_IN_USE`, client vẫn chưa đăng nhập và có thể
+thử lại trên cùng kết nối khi ID được giải phóng. Để chạy đồng thời cả
+hai client, hãy khởi động lại một client với file `--config` riêng để dùng
+ID khác.
 
 ### LOGOUT
 
@@ -181,7 +193,7 @@ trong danh sách các file đang chia sẻ.
 | Tên file, số đối số hoặc cú pháp dòng không hợp lệ. | `400` |
 | Peer nhận lệnh khác `GET`. | `400` |
 | Dòng yêu cầu vượt giới hạn của peer connection. | `400` |
-| Tên file đã bị gỡ khỏi danh sách chia sẻ. | `404` |
+| Tên file chưa từng chia sẻ, đang chờ đăng ký chia sẻ hoặc đã bị gỡ. | `404` |
 | File đang được chia sẻ nhưng không còn trên đĩa hoặc không truy cập được. | `404` |
 | Peer gặp lỗi tạm thời khi mở file nguồn. | `503` |
 
@@ -234,7 +246,7 @@ Sau khi đăng nhập, client đăng ký chia sẻ lại các file vẫn đọc 
 | `200` | Yêu cầu thành công, kể cả khi `SEARCH` không có kết quả, `SHARE` được gửi lại hoặc mục cần `UNSHARE` đã được gỡ. |
 | `400` | Lệnh sai cú pháp, không được hỗ trợ, quá dài hoặc vi phạm quy tắc giao thức, chẳng hạn gửi lại `HELLO` hoặc dùng sai ID. |
 | `401` | Lệnh yêu cầu đăng nhập hoặc thông tin đăng nhập không đúng. |
-| `409` | Username đã được đăng ký, hoặc client gửi `REGISTER` hay `LOGIN` khi đã đăng nhập. |
+| `409` | Username đã được đăng ký, client gửi `REGISTER` hoặc `LOGIN` khi đã đăng nhập, hoặc một phiên khác đang dùng ID đã khai báo khi `LOGIN` (`409 ID_IN_USE`). |
 | `500` | Server gặp lỗi nội bộ khi xử lý tài khoản, `SHARE` hoặc `SEARCH`. |
 | `503` | Server không tạo được phiên điều khiển mới và đóng kết nối. |
 
@@ -244,5 +256,5 @@ Sau khi đăng nhập, client đăng ký chia sẻ lại các file vẫn đọc 
 | --- | --- |
 | `200` | Peer mở được file chia sẻ và bắt đầu gửi các frame. |
 | `400` | Peer nhận `GET` không hợp lệ, lệnh không được hỗ trợ hoặc dòng yêu cầu quá dài. |
-| `404` | File đã bị hủy chia sẻ, không còn trên đĩa hoặc không truy cập được. |
+| `404` | File hiện không được chia sẻ, không còn trên đĩa hoặc không truy cập được. |
 | `503` | Peer gặp lỗi tạm thời khi mở file nguồn. |
