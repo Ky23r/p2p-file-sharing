@@ -51,9 +51,9 @@ khai báo. Khi đăng xuất, server giải phóng ID và xóa các mục chia s
 phiên. Client có thể dùng lại thông tin đã khai báo để đăng nhập trên
 cùng kết nối. Khi kết nối đóng, server xóa cả thông tin khai báo.
 
-Phản hồi thông thường có dạng `<code>\r\n`. Nếu trùng ID khi gửi
-`LOGIN`, server trả `409 ID_IN_USE\r\n`. Phản hồi `SEARCH` thành công
-có thêm số lượng kết quả. Server kiểm tra cú pháp trước khi kiểm tra
+Trên control connection, phản hồi có dạng `<code>\r\n`, với response code
+gồm ba chữ số. Riêng `SEARCH` thành công có thêm số lượng kết quả trên cùng
+dòng. Server kiểm tra cú pháp trước khi kiểm tra
 trạng thái đăng nhập. Nếu lệnh sai cú pháp hoặc không được hỗ trợ,
 server trả `400` rồi tiếp tục nhận lệnh. Nếu dòng quá dài, server cố gửi
 `400` rồi đóng kết nối. Nếu không tạo được phiên, server cố gửi `503`
@@ -96,14 +96,14 @@ EOF hoặc timeout trước khi đọc hết dòng lệnh đã bắt đầu, ser
 | Client gửi yêu cầu hợp lệ khi đã đăng nhập. | `409` |
 | Client chưa đăng nhập và username không tồn tại hoặc mật khẩu không đúng. | `401` |
 | Thông tin đăng nhập đúng nhưng client chưa gửi `HELLO` thành công trên kết nối này. | `400` |
-| Thông tin đăng nhập đúng nhưng phiên khác đang dùng ID đã khai báo. | `409 ID_IN_USE` |
+| Thông tin đăng nhập đúng nhưng phiên khác đang dùng ID đã khai báo. | `409` |
 | Server gặp lỗi nội bộ khi xác thực. | `500` |
 
 Nhiều client có thể đăng nhập cùng một tài khoản nếu mỗi client có ID
-riêng. Sau khi nhận `409 ID_IN_USE`, client vẫn chưa đăng nhập và có thể
-thử lại trên cùng kết nối khi ID được giải phóng. Để chạy đồng thời cả
-hai client, hãy khởi động lại một client với file `--config` riêng để dùng
-ID khác.
+riêng. Nếu client chưa đăng nhập và nhận `409` khi gửi `LOGIN`, client có
+thể thử lại trên cùng kết nối khi ID được giải phóng. Để chạy đồng thời
+cả hai client, hãy khởi động lại một client với file `--config` riêng để
+dùng ID khác.
 
 ### LOGOUT
 
@@ -246,7 +246,7 @@ Sau khi đăng nhập, client đăng ký chia sẻ lại các file vẫn đọc 
 | `200` | Yêu cầu thành công, kể cả khi `SEARCH` không có kết quả, `SHARE` được gửi lại hoặc mục cần `UNSHARE` đã được gỡ. |
 | `400` | Lệnh sai cú pháp, không được hỗ trợ, quá dài hoặc vi phạm quy tắc giao thức, chẳng hạn gửi lại `HELLO` hoặc dùng sai ID. |
 | `401` | Lệnh yêu cầu đăng nhập hoặc thông tin đăng nhập không đúng. |
-| `409` | Username đã được đăng ký, client gửi `REGISTER` hoặc `LOGIN` khi đã đăng nhập, hoặc một phiên khác đang dùng ID đã khai báo khi `LOGIN` (`409 ID_IN_USE`). |
+| `409` | Username đã được đăng ký, client gửi `REGISTER` hoặc `LOGIN` khi đã đăng nhập, hoặc một phiên khác đang dùng ID đã khai báo khi `LOGIN`. |
 | `500` | Server gặp lỗi nội bộ khi xử lý tài khoản, `SHARE` hoặc `SEARCH`. |
 | `503` | Server không tạo được phiên điều khiển mới và đóng kết nối. |
 

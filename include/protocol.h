@@ -22,8 +22,6 @@ enum protocol_status {
 #define CMD_SEARCH "SEARCH"
 #define CMD_GET "GET"
 
-#define LOGIN_ID_IN_USE_REPLY "409 ID_IN_USE"
-
 #define PASSWORD_MIN 8U
 #define CONTROL_LINE_MAX 65536U /* Bytes before LF, including CR. */
 #define PROTOCOL_FILENAME_MAX 255U

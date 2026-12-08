@@ -95,6 +95,8 @@ class ClientServerIntegrationTests(unittest.TestCase):
         duplicate = self.client("duplicate", 20)
         duplicate.send(f"login alice\n{PASSWORD}")
         duplicate.expect("Client ID 20 is already in use. Retry later or use a different --config file.")
+        self.owner.send(f"login alice\n{PASSWORD}")
+        self.owner.expect("Account or session conflict")
         self.share("owner.bin", b"data")
         self.assertEqual(self.search(self.viewer, "owner.bin"), [self.expected_row("owner.bin")])
 

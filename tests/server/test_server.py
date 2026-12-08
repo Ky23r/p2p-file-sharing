@@ -305,10 +305,10 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(second.command("HELLO 10 2"), b"200")
             self.login(first)
             self.assertEqual(second.command("LOGIN alice WrongPass!"), b"401")
-            self.assertEqual(second.command("LOGIN alice " + PASSWORD), b"409 ID_IN_USE")
+            self.assertEqual(second.command("LOGIN alice " + PASSWORD), b"409")
             self.assertEqual(first.command("LOGOUT"), b"200")
             self.login(second)
-            self.assertEqual(first.command("LOGIN alice " + PASSWORD), b"409 ID_IN_USE")
+            self.assertEqual(first.command("LOGIN alice " + PASSWORD), b"409")
             self.assertEqual(second.command("LOGOUT"), b"200")
             self.login(first)
 
@@ -323,7 +323,7 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(second.command("HELLO 99 100"), b"200")
             def claimed():
                 response = second.command("LOGIN alice " + PASSWORD)
-                self.assertIn(response, (b"200", b"409 ID_IN_USE"))
+                self.assertIn(response, (b"200", b"409"))
                 return response == b"200"
             eventually(claimed)
 
@@ -374,7 +374,7 @@ class ServerTests(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(clients)) as pool:
             results = list(pool.map(claim, clients))
         self.assertEqual(results.count(b"200"), 1)
-        self.assertEqual(results.count(b"409 ID_IN_USE"), 5)
+        self.assertEqual(results.count(b"409"), 5)
 
     def test_persistence_hashes_salts_and_permissions(self):
         server = self.start()

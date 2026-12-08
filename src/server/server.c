@@ -99,8 +99,7 @@ static int session_response(enum session_result result)
 
 static int dispatch(server_state *server, session *client, const char *command,
                     char *line, size_t length, file_match **matches, size_t *match_count,
-                    const char **username, const char **reply_line,
-                    char *detail, size_t detail_capacity)
+                    const char **username, char *detail, size_t detail_capacity)
 {
     char *args[3];
     size_t count = protocol_tokens(line, length, args, sizeof(args) / sizeof(args[0]));
@@ -118,8 +117,6 @@ static int dispatch(server_state *server, session *client, const char *command,
         if (result == AUTH_OK) {
             if (!registering) {
                 enum session_result login = session_login(&server->sessions, client);
-                if (login == SESSION_ID_IN_USE)
-                    *reply_line = LOGIN_ID_IN_USE_REPLY CRLF;
                 if (login != SESSION_OK)
                     return session_response(login);
             }
@@ -199,14 +196,13 @@ static void *client_worker(void *argument)
 
         const char *command = result == NET_LINE_OK ? protocol_command(line, length) : NULL;
         const char *username = NULL;
-        const char *reply_line = NULL;
         int status = STATUS_BAD_REQUEST;
         file_match *matches = NULL;
         size_t match_count = 0;
         char detail[PROTOCOL_FILENAME_TOKEN_MAX + 64] = "";
         if (command != NULL && strcmp(command, CMD_GET) != 0) {
             status = dispatch(args.server, args.client, command, line, length, &matches, &match_count,
-                              &username, &reply_line, detail, sizeof(detail));
+                              &username, detail, sizeof(detail));
         }
         service_log_write(&args.server->log, "REQUEST fd=%d ip=%s command=%s result=%d%s%s%s%s",
                           fd, args.client->ip, command != NULL ? command : "UNKNOWN", status,
@@ -216,9 +212,7 @@ static void *client_worker(void *argument)
         OPENSSL_cleanse(line, capacity);
         OPENSSL_cleanse(reader.buffer, reader.next);
         bool sent;
-        if (reply_line != NULL) {
-            sent = send_all(fd, reply_line, strlen(reply_line)) >= 0;
-        } else if (status == STATUS_OK && strcmp(command, CMD_SEARCH) == 0) {
+        if (status == STATUS_OK && strcmp(command, CMD_SEARCH) == 0) {
             char record[64];
             int length = snprintf(record, sizeof(record), "%d %zu" CRLF, status, match_count);
             sent = send_all(fd, record, (size_t)length) >= 0;

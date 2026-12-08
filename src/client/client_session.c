@@ -94,7 +94,12 @@ static enum request_result error_response_locked(ClientSession *client, const ch
         break;
     case STATUS_CONFLICT:
         if (account) {
-            puts("Account or session conflict");
+            if (!registering && !client->logged_in) {
+                printf("Client ID %" PRIu32 " is already in use. Retry later or use a different --config file.\n",
+                       client->id);
+            } else {
+                puts("Account or session conflict");
+            }
             return REQUEST_REJECTED;
         }
         break;
@@ -132,12 +137,6 @@ static enum request_result exchange_locked(ClientSession *client, const char *co
     size_t length;
     if (!request_locked(client, request, &length))
         return REQUEST_FAILED;
-    if (strcmp(command, CMD_LOGIN) == 0 && length == sizeof(LOGIN_ID_IN_USE_REPLY) - 1 &&
-        memcmp(client->response, LOGIN_ID_IN_USE_REPLY, length) == 0) {
-        printf("Client ID %" PRIu32 " is already in use. Retry later or use a different --config file.\n",
-               client->id);
-        return REQUEST_REJECTED;
-    }
     int status = protocol_status(client->response, length);
     return status == STATUS_OK ? REQUEST_OK : error_response_locked(client, command, status);
 }

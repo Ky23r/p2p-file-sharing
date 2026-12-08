@@ -63,7 +63,7 @@ class FileProtocolTests(unittest.TestCase):
             self.assertEqual(first.command("LOGIN alice WrongPass!"), b"401")
             self.assertEqual(second.command("HELLO 30 9031"), b"200")
             self.assertEqual(second.command(f"LOGIN alice {PASSWORD}"), b"200")
-            self.assertEqual(first.command(f"LOGIN alice {PASSWORD}"), b"409 ID_IN_USE")
+            self.assertEqual(first.command(f"LOGIN alice {PASSWORD}"), b"409")
             self.assertEqual(first.command("SEARCH notes.txt"), b"401")
             self.assertEqual(second.command("SHARE 31 notes.txt"), b"400")
             self.assertEqual(second.command("SHARE 30 notes.txt"), b"200")

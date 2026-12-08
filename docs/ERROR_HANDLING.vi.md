@@ -32,7 +32,7 @@ frame khi truyền file.
 | Gửi lại `HELLO`, đăng nhập bằng thông tin hợp lệ khi chưa gửi `HELLO`, hoặc gửi `SHARE` với ID không khớp sau khi đăng nhập | Server trả `400` và giữ nguyên trạng thái phiên. |
 | Username không tồn tại, sai mật khẩu hoặc dùng lệnh yêu cầu đăng nhập khi chưa đăng nhập | Server trả `401`. Client có thể sửa thông tin đăng nhập hoặc đăng nhập rồi gửi lại lệnh. |
 | Đăng ký username đã tồn tại, hoặc gửi `REGISTER` hay `LOGIN` khi đã đăng nhập | Server trả `409` và giữ kết nối mở. |
-| Thông tin đăng nhập đúng nhưng phiên khác đang dùng ID đã khai báo | Server trả `409 ID_IN_USE` và giữ kết nối mở. Client báo trùng ID và có thể thử lại sau khi phiên kia giải phóng ID. |
+| Thông tin đăng nhập đúng nhưng phiên khác đang dùng ID đã khai báo | Server trả `409` và giữ kết nối mở. Client đang ở trạng thái chưa đăng nhập sẽ báo trùng ID và có thể thử lại sau khi phiên kia giải phóng ID. |
 | Lỗi nội bộ khi xử lý tài khoản, chia sẻ hoặc tìm kiếm | Server trả `500` và giữ kết nối mở. Đăng ký chỉ thành công sau khi dữ liệu tài khoản mới được đồng bộ xuống đĩa. |
 | Phản hồi từ server sai định dạng, bị thiếu hoặc không phù hợp với lệnh đã gửi | Client bỏ phản hồi, xóa lựa chọn tìm kiếm và đóng control connection. |
 

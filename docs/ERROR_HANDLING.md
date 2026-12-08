@@ -32,7 +32,7 @@ and file transfer framing.
 | Repeated `HELLO`, valid login credentials before `HELLO`, or a logged-in `SHARE` with a mismatched ID | The server replies `400` and preserves the existing session state. |
 | Unknown account, wrong password, or a protected command sent while logged out | The server replies `401`. The client can correct the credentials or log in and retry. |
 | Duplicate username on registration, or `REGISTER` or `LOGIN` while logged in | The server replies `409` and keeps the connection open. |
-| Valid login credentials with an ID already active on another session | The server replies `409 ID_IN_USE` and keeps the connection open. The client reports the conflict and can retry after the other session releases the ID. |
+| Valid login credentials with an ID already active on another session | The server replies `409` and keeps the connection open. A logged-out client recognizes this as an ID conflict and can retry after the other session releases the ID. |
 | Internal account, share, or search error | The server replies `500` and keeps the connection open. Account creation succeeds only after the new record is synced to disk. |
 | Unexpected or incomplete server reply | The client discards the reply, clears its search selection, and closes the control connection. |
 

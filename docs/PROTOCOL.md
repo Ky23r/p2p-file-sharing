@@ -46,8 +46,8 @@ and reserves the ID for the session. Logout releases the ID and removes the
 session's shares while retaining the announcement for a later login on the
 same connection. Disconnect releases the ID, shares, and announcement.
 
-Ordinary replies use `<code>\r\n`. A `LOGIN` with a conflicting ID returns
-`409 ID_IN_USE\r\n`. A successful `SEARCH` includes a result count.
+Control replies use `<code>\r\n` with a three-digit response code. A
+successful `SEARCH` adds a result count on the same line.
 The server validates request syntax before checking session state. It
 replies `400` to a malformed or unsupported command and continues reading
 requests. If a line exceeds the limit, the server attempts to send `400`
@@ -92,13 +92,13 @@ connection without a reply.
 | The client sends a valid request while already logged in. | `409` |
 | The client is logged out and the username is unknown or the password is incorrect. | `401` |
 | The credentials are correct, but the client has not completed `HELLO` on this connection. | `400` |
-| The credentials are correct, but another session is using the announced ID. | `409 ID_IN_USE` |
+| The credentials are correct, but another session is using the announced ID. | `409` |
 | The server encounters an internal error while checking the credentials. | `500` |
 
 Multiple clients can use the same account at the same time with distinct
-client IDs. After `409 ID_IN_USE`, the client stays logged out and can retry
-on the same connection after the ID is released. To run both clients at the
-same time, restart one with a separate `--config` file for a different ID.
+client IDs. If a logged-out client receives `409` on `LOGIN`, it can retry
+on the same connection after the ID is released. To run both clients at
+the same time, restart one with a separate `--config` file for a different ID.
 
 ### LOGOUT
 
@@ -239,7 +239,7 @@ After login, the client republishes readable files saved in its catalog.
 | `200` | The request succeeds. This includes an empty `SEARCH`, a repeated `SHARE`, and an `UNSHARE` for an absent listing. |
 | `400` | The request is malformed, unsupported, or too long, or it violates a protocol rule such as sending a second `HELLO` or using the wrong ID. |
 | `401` | The command requires login, or the supplied login credentials are incorrect. |
-| `409` | The username is already registered, a logged-in client sends `REGISTER` or `LOGIN`, or another session already uses the ID announced for `LOGIN` (`409 ID_IN_USE`). |
+| `409` | The username is already registered, a logged-in client sends `REGISTER` or `LOGIN`, or another session already uses the ID announced for `LOGIN`. |
 | `500` | An internal error occurs while processing an account, `SHARE`, or `SEARCH` request. |
 | `503` | The server cannot set up a new control session and closes the connection. |
 
