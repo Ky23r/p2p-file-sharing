@@ -222,18 +222,18 @@ After login, the client republishes readable files saved in its catalog.
 
 ### Control connection
 
-| Code | When the server uses it | Why these cases share a code |
+| Response code | Condition | Notes |
 | --- | --- | --- |
 | `200` | The request succeeds. This includes an empty `SEARCH`, a repeated `SHARE`, and an `UNSHARE` for an absent listing. | The request achieved the intended result. The command determines what follows the code, such as a count and result rows for `SEARCH`. |
 | `400` | The request is malformed, unsupported, or too long, or it violates a protocol rule such as sending a second `HELLO` or using the wrong ID. | The server cannot process the request as sent. The client needs to correct the input or satisfy the protocol rule before retrying. An oversized line also closes the connection. |
 | `401` | The command requires login, or the supplied login credentials are incorrect. | Authentication is required or failed. An unknown username and a wrong password share the same reply, so the login response does not reveal which value was wrong. |
 | `409` | The username is already registered, or a logged-in client sends `REGISTER` or `LOGIN`. | A well-formed request conflicts with an existing account or session state. The client can choose another username or log out, depending on the request. |
-| `500` | An internal error occurs while processing an account, `SHARE`, or `SEARCH` request. | The failure happens on the server during processing. The client can report a server error using one code while the control connection stays open. |
+| `500` | An internal error occurs while processing an account, `SHARE`, or `SEARCH` request. | The client reports a server error. The control connection stays open. |
 | `503` | The server cannot set up a new control session and closes the connection. | Session setup fails before requests can be served. The client needs a new connection to try again. |
 
 ### Peer connection
 
-| Code | When the uploader uses it | Why these cases share a code |
+| Response code | Condition | Notes |
 | --- | --- | --- |
 | `200` | The uploader opens the shared file and starts sending frames. | Empty and non-empty files follow the same transfer format. The downloader reads frames until it receives the complete final frame. |
 | `400` | The peer receives an invalid `GET`, an unsupported command, or an oversized request line. | The peer cannot start a transfer from that request. It attempts to send the same error before closing the connection. |

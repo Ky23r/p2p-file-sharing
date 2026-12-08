@@ -158,7 +158,8 @@ Ví dụ dưới đây là một phản hồi cho lệnh `SEARCH my%20notes.txt`
 Sau dòng trạng thái là đúng `count` dòng theo định dạng
 `<id> <IPv4> <port>`. Server tìm theo tên file chính xác, bỏ qua client
 đang tìm và sắp xếp kết quả theo ID tăng dần. Nếu không có kết quả, server
-chỉ trả `200 0`. Nếu gặp lỗi khi tìm, server chỉ trả một dòng mã phản hồi.
+chỉ trả `200 0`. Nếu tìm kiếm gặp lỗi, server chỉ gửi một dòng chứa
+response code.
 
 Khi tìm lần mới, client xóa lựa chọn cũ. Client chỉ hiển thị kết quả sau
 khi nhận đủ và kiểm tra tất cả các dòng. Nếu phản hồi sai định dạng hoặc
@@ -184,7 +185,7 @@ trong danh sách các file đang chia sẻ.
 | File đang được chia sẻ nhưng không còn trên đĩa hoặc không truy cập được. | `404` |
 | Peer gặp lỗi tạm thời khi mở file nguồn. | `503` |
 
-Khi gặp lỗi, peer cố gửi mã phản hồi rồi đóng kết nối. Nếu gặp EOF hoặc
+Khi gặp lỗi, peer cố gửi response code rồi đóng kết nối. Nếu gặp EOF hoặc
 timeout trong lúc vẫn đang chờ đọc dòng yêu cầu, peer đóng kết nối mà
 không gửi phản hồi.
 
@@ -224,24 +225,24 @@ client báo lỗi và giữ nguyên file đó. Nếu kết nối đóng trước
 Sau khi đăng nhập, client đăng ký chia sẻ lại các file vẫn đọc được trong
 `index.txt`.
 
-## Tóm tắt mã phản hồi
+## Tóm tắt response code
 
 ### Control connection
 
-| Mã | Khi nào server trả mã này | Vì sao dùng chung mã |
+| Response code | Tình huống | Ghi chú |
 | --- | --- | --- |
-| `200` | Yêu cầu thành công, kể cả khi `SEARCH` không có kết quả, `SHARE` được gửi lại hoặc mục cần `UNSHARE` đã được gỡ. | Yêu cầu đã đạt kết quả mong muốn. Dữ liệu theo sau tùy vào lệnh, chẳng hạn `SEARCH` trả số lượng và các dòng kết quả tương ứng. |
-| `400` | Lệnh sai cú pháp, không được hỗ trợ, quá dài hoặc vi phạm quy tắc giao thức, chẳng hạn gửi lại `HELLO` hoặc dùng sai ID. | Server không thể xử lý yêu cầu như đã gửi. Client cần sửa đầu vào hoặc đáp ứng điều kiện của lệnh trước khi thử lại. Nếu dòng quá dài, server đóng kết nối sau khi cố gửi mã. |
-| `401` | Lệnh yêu cầu đăng nhập hoặc thông tin đăng nhập không đúng. | Client cần đăng nhập hoặc sửa thông tin đăng nhập. Login dùng cùng một mã khi username không tồn tại hoặc mật khẩu sai, để phản hồi không chỉ ra thông tin nào sai. |
+| `200` | Yêu cầu thành công, kể cả khi `SEARCH` không có kết quả, `SHARE` được gửi lại hoặc mục cần `UNSHARE` đã được gỡ. | Dữ liệu theo sau tùy vào lệnh. Với `SEARCH`, server trả số lượng và các dòng kết quả tương ứng. |
+| `400` | Lệnh sai cú pháp, không được hỗ trợ, quá dài hoặc vi phạm quy tắc giao thức, chẳng hạn gửi lại `HELLO` hoặc dùng sai ID. | Trước khi gửi lại, client cần sửa yêu cầu hoặc đáp ứng điều kiện của lệnh. Nếu dòng quá dài, server cố trả `400` rồi đóng kết nối. |
+| `401` | Lệnh yêu cầu đăng nhập hoặc thông tin đăng nhập không đúng. | Client cần đăng nhập hoặc sửa thông tin đăng nhập. Server trả cùng một response code khi username không tồn tại hoặc mật khẩu sai, nên phản hồi đăng nhập không phân biệt hai trường hợp. |
 | `409` | Username đã được đăng ký, hoặc client gửi `REGISTER` hay `LOGIN` khi đã đăng nhập. | Yêu cầu đúng cú pháp nhưng xung đột với trạng thái tài khoản hoặc phiên hiện tại. Tùy lệnh, client có thể chọn username khác hoặc đăng xuất trước khi thử lại. |
-| `500` | Server gặp lỗi nội bộ khi xử lý tài khoản, `SHARE` hoặc `SEARCH`. | Lỗi phát sinh trong quá trình server xử lý yêu cầu. Client có thể báo lỗi server bằng cùng một mã và tiếp tục dùng control connection. |
+| `500` | Server gặp lỗi nội bộ khi xử lý tài khoản, `SHARE` hoặc `SEARCH`. | Client báo lỗi server. Control connection vẫn mở. |
 | `503` | Server không tạo được phiên điều khiển mới và đóng kết nối. | Lỗi xảy ra trước khi server có thể phục vụ yêu cầu trên phiên mới. Client cần mở kết nối khác nếu muốn thử lại. |
 
 ### Peer connection
 
-| Mã | Khi nào peer trả mã này | Vì sao dùng chung mã |
+| Response code | Tình huống | Ghi chú |
 | --- | --- | --- |
 | `200` | Peer mở được file chia sẻ và bắt đầu gửi các frame. | File rỗng và file có dữ liệu dùng cùng định dạng truyền. Client tải file đọc các frame cho đến khi nhận đủ frame cuối. |
-| `400` | Peer nhận `GET` không hợp lệ, lệnh không được hỗ trợ hoặc dòng yêu cầu quá dài. | Peer không thể bắt đầu truyền file từ yêu cầu đó. Trong cả ba trường hợp, peer cố gửi cùng một mã lỗi rồi đóng kết nối. |
+| `400` | Peer nhận `GET` không hợp lệ, lệnh không được hỗ trợ hoặc dòng yêu cầu quá dài. | Trong cả ba trường hợp, peer cố trả `400` rồi đóng kết nối trước khi truyền dữ liệu. |
 | `404` | File đã bị hủy chia sẻ, không còn trên đĩa hoặc không truy cập được. | Client báo file không tải được từ peer này. Người dùng có thể chọn peer khác trong kết quả tìm kiếm. |
 | `503` | Peer gặp lỗi tạm thời khi mở file nguồn. | Peer tạm thời không phục vụ được yêu cầu. Client có thể thử lại sau hoặc chọn peer khác. |

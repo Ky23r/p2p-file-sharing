@@ -2,7 +2,7 @@
 
 [English](ERROR_HANDLING.md)
 
-[Giao thức P2P](PROTOCOL.vi.md) mô tả cú pháp lệnh, mã phản hồi và định dạng
+[Giao thức P2P](PROTOCOL.vi.md) mô tả cú pháp lệnh, response code và định dạng
 frame khi truyền file.
 
 ## Khởi động và lưu dữ liệu
