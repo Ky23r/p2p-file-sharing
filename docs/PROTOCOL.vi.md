@@ -57,15 +57,64 @@ hỗ trợ, server trả `400` rồi tiếp tục nhận lệnh. Nếu dòng qu�
 gửi `400` nếu còn gửi được, sau đó đóng kết nối. Nếu không tạo được phiên,
 server cố gửi `503` rồi đóng kết nối.
 
-| Yêu cầu | Thành công | Các trường hợp còn lại khi yêu cầu đúng cú pháp |
-| --- | --- | --- |
-| `HELLO <id> <port>` | `200` lưu ID và cổng cho kết nối. | `400` nếu đã gửi `HELLO` thành công trên kết nối này. |
-| `REGISTER <username> <password>` | `200` tạo tài khoản. Client vẫn ở trạng thái chưa đăng nhập. | `409` nếu username đã tồn tại hoặc client đã đăng nhập. `500` nếu server gặp lỗi khi tạo tài khoản. |
-| `LOGIN <username> <password>` | `200` xác thực người dùng và kích hoạt ID, địa chỉ và cổng đã lưu. | `401` nếu sai username hoặc mật khẩu. Khi thông tin đăng nhập đúng, `400` nếu chưa gửi `HELLO` thành công hoặc ID đang được phiên khác sử dụng. `409` nếu client đã đăng nhập. `500` nếu server gặp lỗi khi xác thực. |
-| `LOGOUT` | `200` giải phóng ID và xóa các mục chia sẻ của phiên. | `401` nếu client chưa đăng nhập. |
-| `SHARE <id> <filename>` | `200` đăng ký tên file cho phiên. Gửi lại vẫn thành công và chỉ có một mục trong chỉ mục. | `401` nếu chưa đăng nhập. `400` nếu ID không khớp với ID của phiên. `500` nếu server không thêm được mục chia sẻ. |
-| `UNSHARE <filename>` | `200` gỡ mục chia sẻ của phiên. Yêu cầu vẫn thành công nếu mục đã được gỡ. | `401` nếu chưa đăng nhập. |
-| `SEARCH <filename>` | `200 <count>` mở đầu danh sách các client đang chia sẻ file. | `401` nếu chưa đăng nhập. `500` nếu server không tạo được danh sách kết quả. |
+### HELLO
+
+`HELLO <id> <port>` khai báo ID và cổng lắng nghe của client.
+
+| Tình huống | Phản hồi |
+| --- | --- |
+| Server lưu ID và cổng từ yêu cầu hợp lệ đầu tiên trên kết nối này. | `200` |
+| Thiếu hoặc thừa đối số, hoặc ID hay cổng không hợp lệ. | `400` |
+| Client đã gửi `HELLO` thành công trên kết nối này. Server giữ nguyên thông tin đã lưu. | `400` |
+
+### REGISTER
+
+`REGISTER <username> <password>` tạo tài khoản. Sau khi đăng ký, client vẫn chưa đăng nhập.
+
+| Tình huống | Phản hồi |
+| --- | --- |
+| Client chưa đăng nhập và server tạo được tài khoản. | `200` |
+| Username hoặc mật khẩu sai định dạng, hoặc số đối số không đúng. | `400` |
+| Client gửi yêu cầu hợp lệ khi đã đăng nhập. | `409` |
+| Client chưa đăng nhập và username đã được đăng ký. | `409` |
+| Server gặp lỗi nội bộ khi tạo tài khoản. | `500` |
+
+### LOGIN
+
+`LOGIN <username> <password>` xác thực người dùng và kích hoạt ID, địa chỉ và cổng đã khai báo.
+
+| Tình huống | Phản hồi |
+| --- | --- |
+| Client chưa đăng nhập, thông tin đăng nhập đúng và ID đã khai báo chưa được phiên nào sử dụng. | `200` |
+| Username hoặc mật khẩu sai định dạng, hoặc số đối số không đúng. | `400` |
+| Client gửi yêu cầu hợp lệ khi đã đăng nhập. | `409` |
+| Client chưa đăng nhập và username không tồn tại hoặc mật khẩu không đúng. | `401` |
+| Thông tin đăng nhập đúng nhưng client chưa gửi `HELLO` thành công trên kết nối này. | `400` |
+| Thông tin đăng nhập đúng nhưng phiên khác đang dùng ID đã khai báo. | `400` |
+| Server gặp lỗi nội bộ khi xác thực. | `500` |
+
+### LOGOUT
+
+`LOGOUT` kết thúc phiên đăng nhập và giữ control connection mở.
+
+| Tình huống | Phản hồi |
+| --- | --- |
+| Client đang đăng nhập. Server giải phóng ID, gỡ các mục chia sẻ của phiên và giữ thông tin khai báo để client đăng nhập lại. | `200` |
+| Yêu cầu có đối số. | `400` |
+| Client gửi `LOGOUT` khi chưa đăng nhập. | `401` |
+
+### SHARE
+
+`SHARE <id> <filename>` đăng ký chia sẻ tên file cho phiên hiện tại.
+
+| Tình huống | Phản hồi |
+| --- | --- |
+| Client đã đăng nhập, ID khớp và server thêm tên file vào chỉ mục. | `200` |
+| Phiên này đã chia sẻ tên file với cùng ID. Server giữ đúng một mục trong chỉ mục. | `200` |
+| ID hoặc tên file không hợp lệ, hoặc số đối số không đúng. | `400` |
+| Client gửi yêu cầu hợp lệ khi chưa đăng nhập. | `401` |
+| Client đã đăng nhập nhưng ID trong yêu cầu không khớp ID của phiên. | `400` |
+| Server gặp lỗi nội bộ khi thêm mục chia sẻ. | `500` |
 
 Client lưu tên và đường dẫn của các file thông thường mà nó đọc được.
 Khi đã đăng nhập, client gửi `SHARE` để đăng ký với server. Nếu người dùng
@@ -73,7 +122,30 @@ chọn một thư mục hoặc một file ở đường dẫn khác nhưng trùn
 đã lưu trong danh sách, client từ chối ngay trên máy trước khi gửi
 `SHARE`. Các client khác nhau có thể chia sẻ file cùng tên.
 
-## Kết quả tìm kiếm
+### UNSHARE
+
+`UNSHARE <filename>` gỡ tên file khỏi danh sách chia sẻ của phiên hiện tại.
+
+| Tình huống | Phản hồi |
+| --- | --- |
+| Client đã đăng nhập và server gỡ mục chia sẻ khỏi phiên đó. | `200` |
+| Client đã đăng nhập và phiên này đã không còn chia sẻ tên file đó. | `200` |
+| Tên file không hợp lệ hoặc số đối số không đúng. | `400` |
+| Client gửi yêu cầu hợp lệ khi chưa đăng nhập. | `401` |
+
+### SEARCH
+
+`SEARCH <filename>` tìm các client khác đang chia sẻ đúng tên file.
+
+| Tình huống | Phản hồi |
+| --- | --- |
+| Client đã đăng nhập và tìm thấy ít nhất một peer phù hợp. | `200 <count>`, theo sau là `count` dòng kết quả. |
+| Client đã đăng nhập và không tìm thấy peer nào phù hợp. | Chỉ có dòng `200 0`. |
+| Tên file không hợp lệ hoặc số đối số không đúng. | `400` |
+| Client gửi yêu cầu hợp lệ khi chưa đăng nhập. | `401` |
+| Server gặp lỗi nội bộ khi tạo danh sách kết quả. | `500` |
+
+#### Định dạng kết quả
 
 Ví dụ dưới đây là một phản hồi cho lệnh `SEARCH my%20notes.txt`.
 
@@ -96,19 +168,29 @@ có thể đã bị gỡ.
 
 ## Tải file qua peer connection
 
+### GET
+
 Client tải file kết nối trực tiếp tới peer được chọn và gửi
 `GET <filename>`. Mỗi kết nối xử lý một yêu cầu. Peer gửi file chỉ tìm
 trong danh sách các file đang chia sẻ.
 
-| Mã | Ý nghĩa |
+| Tình huống | Phản hồi |
 | --- | --- |
-| `200` | Peer đã mở được file. Dữ liệu nhị phân theo ngay sau dòng phản hồi. |
-| `400` | Yêu cầu sai cú pháp, không được hỗ trợ hoặc quá dài. |
-| `404` | File đã bị hủy chia sẻ, không tồn tại hoặc không truy cập được. |
-| `503` | Peer gặp lỗi tạm thời khi mở file nguồn. |
+| Peer mở được file đang chia sẻ. | `200`, theo sau là các frame dữ liệu. |
+| Tên file, số đối số hoặc cú pháp dòng không hợp lệ. | `400` |
+| Peer nhận lệnh khác `GET`. | `400` |
+| Dòng yêu cầu vượt giới hạn của peer connection. | `400` |
+| Tên file đã bị gỡ khỏi danh sách chia sẻ. | `404` |
+| File đang được chia sẻ nhưng không còn trên đĩa hoặc không truy cập được. | `404` |
+| Peer gặp lỗi tạm thời khi mở file nguồn. | `503` |
 
-Khi gặp lỗi, peer cố gửi mã phản hồi rồi đóng kết nối. Sau `200\r\n`,
-peer chia dữ liệu thành một hoặc nhiều frame.
+Khi gặp lỗi, peer cố gửi mã phản hồi rồi đóng kết nối. Nếu gặp EOF hoặc
+timeout trong lúc vẫn đang chờ đọc dòng yêu cầu, peer đóng kết nối mà
+không gửi phản hồi.
+
+### Frame dữ liệu
+
+Sau `200\r\n`, peer gửi một hoặc nhiều frame.
 
 | Header | Payload |
 | --- | --- |
@@ -141,3 +223,25 @@ client báo lỗi và giữ nguyên file đó. Nếu kết nối đóng trước
 
 Sau khi đăng nhập, client đăng ký chia sẻ lại các file vẫn đọc được trong
 `index.txt`.
+
+## Tóm tắt mã phản hồi
+
+### Control connection
+
+| Mã | Khi nào server trả mã này | Vì sao dùng chung mã |
+| --- | --- | --- |
+| `200` | Yêu cầu thành công, kể cả khi `SEARCH` không có kết quả, `SHARE` được gửi lại hoặc mục cần `UNSHARE` đã được gỡ. | Yêu cầu đã đạt kết quả mong muốn. Dữ liệu theo sau tùy vào lệnh, chẳng hạn `SEARCH` trả số lượng và các dòng kết quả tương ứng. |
+| `400` | Lệnh sai cú pháp, không được hỗ trợ, quá dài hoặc vi phạm quy tắc giao thức, chẳng hạn gửi lại `HELLO` hoặc dùng sai ID. | Server không thể xử lý yêu cầu như đã gửi. Client cần sửa đầu vào hoặc đáp ứng điều kiện của lệnh trước khi thử lại. Nếu dòng quá dài, server đóng kết nối sau khi cố gửi mã. |
+| `401` | Lệnh yêu cầu đăng nhập hoặc thông tin đăng nhập không đúng. | Client cần đăng nhập hoặc sửa thông tin đăng nhập. Login dùng cùng một mã khi username không tồn tại hoặc mật khẩu sai, để phản hồi không chỉ ra thông tin nào sai. |
+| `409` | Username đã được đăng ký, hoặc client gửi `REGISTER` hay `LOGIN` khi đã đăng nhập. | Yêu cầu đúng cú pháp nhưng xung đột với trạng thái tài khoản hoặc phiên hiện tại. Tùy lệnh, client có thể chọn username khác hoặc đăng xuất trước khi thử lại. |
+| `500` | Server gặp lỗi nội bộ khi xử lý tài khoản, `SHARE` hoặc `SEARCH`. | Lỗi phát sinh trong quá trình server xử lý yêu cầu. Client có thể báo lỗi server bằng cùng một mã và tiếp tục dùng control connection. |
+| `503` | Server không tạo được phiên điều khiển mới và đóng kết nối. | Lỗi xảy ra trước khi server có thể phục vụ yêu cầu trên phiên mới. Client cần mở kết nối khác nếu muốn thử lại. |
+
+### Peer connection
+
+| Mã | Khi nào peer trả mã này | Vì sao dùng chung mã |
+| --- | --- | --- |
+| `200` | Peer mở được file chia sẻ và bắt đầu gửi các frame. | File rỗng và file có dữ liệu dùng cùng định dạng truyền. Client tải file đọc các frame cho đến khi nhận đủ frame cuối. |
+| `400` | Peer nhận `GET` không hợp lệ, lệnh không được hỗ trợ hoặc dòng yêu cầu quá dài. | Peer không thể bắt đầu truyền file từ yêu cầu đó. Trong cả ba trường hợp, peer cố gửi cùng một mã lỗi rồi đóng kết nối. |
+| `404` | File đã bị hủy chia sẻ, không còn trên đĩa hoặc không truy cập được. | Client báo file không tải được từ peer này. Người dùng có thể chọn peer khác trong kết quả tìm kiếm. |
+| `503` | Peer gặp lỗi tạm thời khi mở file nguồn. | Peer tạm thời không phục vụ được yêu cầu. Client có thể thử lại sau hoặc chọn peer khác. |
