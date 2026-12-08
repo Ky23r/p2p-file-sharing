@@ -231,18 +231,18 @@ Sau khi đăng nhập, client đăng ký chia sẻ lại các file vẫn đọc 
 
 | Response code | Tình huống | Ghi chú |
 | --- | --- | --- |
-| `200` | Yêu cầu thành công, kể cả khi `SEARCH` không có kết quả, `SHARE` được gửi lại hoặc mục cần `UNSHARE` đã được gỡ. | Dữ liệu theo sau tùy vào lệnh. Với `SEARCH`, server trả số lượng và các dòng kết quả tương ứng. |
-| `400` | Lệnh sai cú pháp, không được hỗ trợ, quá dài hoặc vi phạm quy tắc giao thức, chẳng hạn gửi lại `HELLO` hoặc dùng sai ID. | Trước khi gửi lại, client cần sửa yêu cầu hoặc đáp ứng điều kiện của lệnh. Nếu dòng quá dài, server cố trả `400` rồi đóng kết nối. |
-| `401` | Lệnh yêu cầu đăng nhập hoặc thông tin đăng nhập không đúng. | Client cần đăng nhập hoặc sửa thông tin đăng nhập. Server trả cùng một response code khi username không tồn tại hoặc mật khẩu sai, nên phản hồi đăng nhập không phân biệt hai trường hợp. |
-| `409` | Username đã được đăng ký, hoặc client gửi `REGISTER` hay `LOGIN` khi đã đăng nhập. | Yêu cầu đúng cú pháp nhưng xung đột với trạng thái tài khoản hoặc phiên hiện tại. Tùy lệnh, client có thể chọn username khác hoặc đăng xuất trước khi thử lại. |
-| `500` | Server gặp lỗi nội bộ khi xử lý tài khoản, `SHARE` hoặc `SEARCH`. | Client báo lỗi server. Control connection vẫn mở. |
-| `503` | Server không tạo được phiên điều khiển mới và đóng kết nối. | Lỗi xảy ra trước khi server có thể phục vụ yêu cầu trên phiên mới. Client cần mở kết nối khác nếu muốn thử lại. |
+| `200` | Yêu cầu thành công, kể cả khi `SEARCH` không có kết quả, `SHARE` được gửi lại hoặc mục cần `UNSHARE` đã được gỡ. | Dữ liệu theo sau tùy vào lệnh. |
+| `400` | Lệnh sai cú pháp, không được hỗ trợ, quá dài hoặc vi phạm quy tắc giao thức, chẳng hạn gửi lại `HELLO` hoặc dùng sai ID. | Sửa yêu cầu trước khi gửi lại. Server đóng kết nối nếu dòng quá dài. |
+| `401` | Lệnh yêu cầu đăng nhập hoặc thông tin đăng nhập không đúng. | Username không tồn tại và mật khẩu sai nhận cùng phản hồi. |
+| `409` | Username đã được đăng ký, hoặc client gửi `REGISTER` hay `LOGIN` khi đã đăng nhập. | Đổi username hoặc đăng xuất, tùy lệnh. |
+| `500` | Server gặp lỗi nội bộ khi xử lý tài khoản, `SHARE` hoặc `SEARCH`. | Control connection vẫn mở. |
+| `503` | Server không tạo được phiên điều khiển mới và đóng kết nối. | Mở kết nối mới để thử lại. |
 
 ### Peer connection
 
 | Response code | Tình huống | Ghi chú |
 | --- | --- | --- |
-| `200` | Peer mở được file chia sẻ và bắt đầu gửi các frame. | File rỗng và file có dữ liệu dùng cùng định dạng truyền. Client tải file đọc các frame cho đến khi nhận đủ frame cuối. |
-| `400` | Peer nhận `GET` không hợp lệ, lệnh không được hỗ trợ hoặc dòng yêu cầu quá dài. | Trong cả ba trường hợp, peer cố trả `400` rồi đóng kết nối trước khi truyền dữ liệu. |
-| `404` | File đã bị hủy chia sẻ, không còn trên đĩa hoặc không truy cập được. | Client báo file không tải được từ peer này. Người dùng có thể chọn peer khác trong kết quả tìm kiếm. |
-| `503` | Peer gặp lỗi tạm thời khi mở file nguồn. | Peer tạm thời không phục vụ được yêu cầu. Client có thể thử lại sau hoặc chọn peer khác. |
+| `200` | Peer mở được file chia sẻ và bắt đầu gửi các frame. | Đọc đến khi nhận đủ frame cuối. |
+| `400` | Peer nhận `GET` không hợp lệ, lệnh không được hỗ trợ hoặc dòng yêu cầu quá dài. | Peer đóng kết nối trước khi gửi dữ liệu file. |
+| `404` | File đã bị hủy chia sẻ, không còn trên đĩa hoặc không truy cập được. | Thử peer khác trong kết quả tìm kiếm. |
+| `503` | Peer gặp lỗi tạm thời khi mở file nguồn. | Thử lại sau hoặc chọn peer khác. |

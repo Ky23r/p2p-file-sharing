@@ -224,18 +224,18 @@ After login, the client republishes readable files saved in its catalog.
 
 | Response code | Condition | Notes |
 | --- | --- | --- |
-| `200` | The request succeeds. This includes an empty `SEARCH`, a repeated `SHARE`, and an `UNSHARE` for an absent listing. | The request achieved the intended result. The command determines what follows the code, such as a count and result rows for `SEARCH`. |
-| `400` | The request is malformed, unsupported, or too long, or it violates a protocol rule such as sending a second `HELLO` or using the wrong ID. | The server cannot process the request as sent. The client needs to correct the input or satisfy the protocol rule before retrying. An oversized line also closes the connection. |
-| `401` | The command requires login, or the supplied login credentials are incorrect. | Authentication is required or failed. An unknown username and a wrong password share the same reply, so the login response does not reveal which value was wrong. |
-| `409` | The username is already registered, or a logged-in client sends `REGISTER` or `LOGIN`. | A well-formed request conflicts with an existing account or session state. The client can choose another username or log out, depending on the request. |
-| `500` | An internal error occurs while processing an account, `SHARE`, or `SEARCH` request. | The client reports a server error. The control connection stays open. |
-| `503` | The server cannot set up a new control session and closes the connection. | Session setup fails before requests can be served. The client needs a new connection to try again. |
+| `200` | The request succeeds. This includes an empty `SEARCH`, a repeated `SHARE`, and an `UNSHARE` for an absent listing. | Any data that follows depends on the command. |
+| `400` | The request is malformed, unsupported, or too long, or it violates a protocol rule such as sending a second `HELLO` or using the wrong ID. | Correct the request before retrying. Oversized lines close the connection. |
+| `401` | The command requires login, or the supplied login credentials are incorrect. | Unknown usernames and wrong passwords get the same reply. |
+| `409` | The username is already registered, or a logged-in client sends `REGISTER` or `LOGIN`. | Use another username or log out, depending on the command. |
+| `500` | An internal error occurs while processing an account, `SHARE`, or `SEARCH` request. | The control connection stays open. |
+| `503` | The server cannot set up a new control session and closes the connection. | Retry on a new connection. |
 
 ### Peer connection
 
 | Response code | Condition | Notes |
 | --- | --- | --- |
-| `200` | The uploader opens the shared file and starts sending frames. | Empty and non-empty files follow the same transfer format. The downloader reads frames until it receives the complete final frame. |
-| `400` | The peer receives an invalid `GET`, an unsupported command, or an oversized request line. | The peer cannot start a transfer from that request. It attempts to send the same error before closing the connection. |
-| `404` | The file has been unshared, is missing, or is inaccessible. | The downloader reports that the file is unavailable from this peer. The user can choose another peer from the search results. |
-| `503` | A temporary error prevents the uploader from opening the source. | The uploader is temporarily unable to serve the request. The downloader can try again later or select another peer. |
+| `200` | The uploader opens the shared file and starts sending frames. | Read until the final frame is complete. |
+| `400` | The peer receives an invalid `GET`, an unsupported command, or an oversized request line. | The peer closes the connection before sending file data. |
+| `404` | The file has been unshared, is missing, or is inaccessible. | Try another peer in the search results. |
+| `503` | A temporary error prevents the uploader from opening the source. | Retry later or choose another peer. |
