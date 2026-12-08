@@ -1,61 +1,64 @@
 # Error handling
 
-See the [protocol](PROTOCOL.md) for wire syntax and numeric reply codes.
+[Tiếng Việt](ERROR_HANDLING.vi.md)
 
-## Startup and persisted data
+The [protocol specification](PROTOCOL.md) defines request syntax, reply codes,
+and file transfer framing.
 
-| Scenario | Detection | Handling |
-| --- | --- | --- |
-| Invalid address, port, or option | Argument parsing and IPv4 conversion fail | Print a diagnostic and exit before serving. |
-| Address already bound or connection cannot be established | Socket setup, bind, connect, or connect timeout fails | Release allocated resources. Startup fails for the control connection; a selected peer connection failure is handled as a download failure. |
-| Missing client ID file | Opening the ID file returns `ENOENT` | Generate a random 32-bit ID, sync the temporary record, and publish it without overwriting. Read the winning record if another instance created it first. |
-| Malformed or unreadable client ID | File checks, read, or decimal validation fail | Exit and preserve the existing file. |
-| Missing client catalog | Opening the catalog returns `ENOENT` | Start with an empty catalog under the catalog lock. |
-| Invalid, unsafe, or locked catalog | File checks, exclusive lock, or record parsing fails | Exit and preserve existing catalog data. Source files are checked when published or served. |
-| Unreadable, unsafe, locked, or malformed account store | Open, file checks, lock, or record decoding fails | The server fails startup and preserves account contents. |
-| Invalid service-log destination | Open or file checks fail, or the log resolves to the account store | The server fails startup before writing log events. |
-| Runtime log failure | Timestamp, memory allocation, or log write fails | Logging is best effort. Request handling proceeds. |
+## Startup and local storage
+
+| Situation | Handling |
+| --- | --- |
+| Invalid address, port, or option | The affected program prints an error and exits. |
+| Listening port unavailable, or control connection cannot be established | The affected program reports the socket error and exits. A connection failure to a selected peer instead fails that download. |
+| `config.txt` is missing | The client generates and saves a random 32-bit ID. |
+| `config.txt` is unreadable or contains an invalid ID | The client reports an error, preserves the file, and exits. |
+| `index.txt` is missing | The client starts with an empty catalog. |
+| `index.txt` is invalid, unsafe to open, or locked by another process | The client preserves the catalog and exits. |
+| The account database is unreadable, invalid, unsafe to open, or locked | The server preserves the database and fails startup. |
+| The service log cannot be opened safely or points to the account database | The server fails startup. If a log write fails during operation, request processing continues. |
 
 ## Control connection and accounts
 
-| Scenario | Detection | Handling |
-| --- | --- | --- |
-| Split or coalesced TCP input | Buffered reads see part of a line or bytes from later commands | Reassemble complete CRLF lines and process requests in order. |
-| Malformed request | CRLF, ASCII framing, command, arity, numeric value, or filename validation fails | Reply `400` and continue with the next line. |
-| Oversized request | More than 65,536 bytes precede LF | Attempt a `400` reply and close that connection. |
-| Partial request, stalled reply, or socket failure | EOF, active I/O timeout, or send/receive fails | End the affected connection. The server clears its peer ID and advertisements. The client clears selections and disables new uploads after a control failure. |
-| Idle or silently disconnected control connection | A socket reports failure after TCP keepalive probes | Healthy idle sessions stay open. A detected disconnect releases the active ID and advertisements. |
-| Capacity or worker startup failure | The server cannot allocate or start a session | Attempt a `503` reply and close the incoming socket. |
-| Commands before login or incorrect credentials | Session state or password verification check fails | Reply `401`. Unknown accounts and wrong passwords use the same response. |
-| Missing active announcement or owner mismatch | Session or client ID check fails | Reply `403` and preserve other owners' shares. |
-| Duplicate account, claimed client ID, or account command while logged in | Account lookup or session state check reports a conflict | Reply `409`. A rejected login or announcement leaves previous valid state intact. |
-| Hashing, allocation, or account write failure | Credential preparation, allocation, or account append or sync fails | Reply `500`. A new account becomes available after its record is synced. A failed append is rolled back. A failed rollback disables further account operations. |
-| Invalid or incomplete control response | Status, framing, or expected search count/rows fail validation | The client rejects incomplete data, clears selections, and ends the control session. |
+| Situation | Handling |
+| --- | --- |
+| A TCP read contains part of a command or multiple commands | The receiver buffers bytes and reads one complete CRLF line at a time. The server processes commands in order. |
+| Malformed or unsupported command | The server replies `400` and continues on the same connection. |
+| Control line exceeds 65,537 bytes including CRLF | The server attempts to send `400` and closes that connection. |
+| Connection ends during a command or a reply, or active I/O times out | The affected connection ends. The server releases the ID and removes the session's shares. The client clears its search results and stops serving new uploads after control failure. |
+| Client is idle or its network disappears | Healthy idle connections stay open. TCP keepalive detects a lost connection, after which the server releases the ID and shares. |
+| The server cannot create a control session | The server attempts to send `503` and closes the incoming connection. |
+| Repeated `HELLO`, valid credentials before `HELLO` or with an already-active ID, or a logged-in `SHARE` with a mismatched ID | The server replies `400` and preserves the existing session state. |
+| Unknown account, wrong password, or a protected command sent while logged out | The server replies `401`. The client can correct the credentials or log in and retry. |
+| Duplicate username on registration, or `REGISTER` or `LOGIN` while logged in | The server replies `409` and keeps the connection open. |
+| Internal account, share, or search error | The server replies `500` and keeps the connection open. Account creation succeeds only after the new record is synced to disk. |
+| Unexpected or incomplete server reply | The client discards the reply, clears its search selection, and closes the control connection. |
 
 ## Sharing and discovery
 
-| Scenario | Detection | Handling |
-| --- | --- | --- |
-| Invalid local source or same basename at a different path | Path resolution, filename validation, regular-file check, or catalog lookup fails | Reject the share. Keep any existing entry intact. |
-| Catalog save fails during share or unshare | Temporary file creation, write, sync, or atomic rename fails | Preserve the previous catalog and its serving state. Show a local error. |
-| Share saved without an active session, or first publication rejected | The server has no successful `SHARE` for that entry | Keep the file pending. A subsequent login or `share PATH` can publish it. |
-| Re-publication rejected for an already advertised readable file | The server rejects `SHARE` while the local source is still valid | Preserve the current advertisement and upload access. |
-| Server rejects withdrawal after local removal | The catalog save succeeded and `UNSHARE` returned a recoverable error | Stop new uploads and retry the queued withdrawal about every 10 seconds while connected. A successful share of the same name cancels it. Disconnect clears the advertisement. |
-| Withdrawal reply is lost | Control response read fails after the catalog was saved | End the failed connection. The saved removal survives restart, so the share stays absent on the next login. |
-| Empty search or stale selection | Count is zero, or selected index is outside the latest result list | Display `Found 0` for zero matches and reject invalid download selections. The old selection is cleared when a new search starts or the session ends. |
-| Search interrupted during a snapshot | A row is missing, malformed, duplicated, out of order, or refers to the requester | Reject the whole response and close the control connection. No partial list becomes selectable. |
+| Situation | Handling |
+| --- | --- |
+| User shares a directory, a file the client cannot read, or another local file with the same basename | The client rejects the operation before sending `SHARE` and keeps the existing catalog entry, if any. |
+| Saving `index.txt` fails during share or unshare | The client reports a local error and preserves the previous catalog and its serving state. |
+| Share is saved while logged out, or its first registration is rejected | The catalog entry stays pending. The next successful login or another `share PATH` can publish it. |
+| Another `SHARE` is rejected for a readable file already advertised | The existing listing and upload access are preserved. |
+| The server rejects `UNSHARE` after local removal | The client stops serving new requests for the file and reports the rejection. Repeat `unshare NAME` to withdraw the listing. The withdrawal also occurs on logout or disconnect. |
+| The `UNSHARE` reply is lost after local removal | The client ends the failed control connection. The saved catalog keeps the file removed on the next login. |
+| No matches or the user selects an invalid result number | The client displays `Found 0` for an empty search and rejects an invalid selection. Starting a new search or ending the session clears the previous selection. |
+| Search result list is incomplete or contains an invalid, duplicate, out-of-order, or self-referencing row | The client rejects the whole list and closes the control connection. |
 
-## Peer transfers and shutdown
+## Download failures
 
-| Scenario | Detection | Handling |
-| --- | --- | --- |
-| Invalid `GET` or unavailable source | Request validation fails, or the requested file cannot be opened from the active catalog | Reply `400` for an invalid request, `404` for an unshared or stale file, or `503` for a temporary open error. Close the peer socket. |
-| Source confirmed stale | The owner reopens the advertised path and confirms a permanent source error such as a missing file or final symlink | Send `FAIL` with `404`. The server withdraws only the owner's advertisement and the client keeps the catalog entry pending. |
-| Refused connection, timeout, read or send error, or broken framing | Transport fails or the downloader sees an invalid status, malformed frame, or EOF before a complete `<end>` frame | Abort the transfer and clean up the partial file. An active control session reports the unconfirmed failure as `FAIL` with `503`. The server keeps the advertisement. |
-| Existing destination, local write failure, or final-name race | Destination check, temporary file creation, write, sync, or atomic publication fails | Preserve existing files. Remove this attempt's temporary file when possible. Destination failures stay local. |
-| Source changes during upload | The uploader encounters EOF on the open file, which can grow or shrink during a transfer | The final frame reflects the bytes read from the open source. The content of a growing or changing file can differ from its earlier contents. |
-| Cancellation, termination signal, or normal quit | The client handles a signal or exits its terminal loop | Interrupt sockets, restore password echo when applicable, discard incomplete downloads, and join workers. A file already published is retained. The server clears the session on disconnect. |
-| Server shutdown | The server receives a shutdown signal | Shut down active sockets, join session workers, and release in-memory announcements and shares. Persisted account records remain available for restart. |
+| Situation | Handling |
+| --- | --- |
+| Invalid peer request | The uploader attempts to send `400` and closes the peer connection. |
+| Source is unshared, missing, or inaccessible, or cannot be opened because of a temporary error | The uploader attempts to send `404` for an unavailable file or `503` for a temporary error, then closes the peer connection. |
+| Peer connection is refused or times out, the reply is malformed, or the stream ends before a complete final frame | The downloader reports a failed transfer and removes its temporary file when possible. |
+| The source changes during upload | The uploader reads the open source through EOF. The downloaded content can reflect changes made while the transfer is in progress. |
+| Destination exists, or local creation, write, sync, or publication fails | The downloader reports a local file error, preserves any existing destination, and removes its temporary file when possible. |
+| Client is interrupted or exits | The client closes its sockets, restores terminal echo if needed, and discards incomplete downloads when possible. Completed downloads are retained. |
+| Server shuts down | The server closes active connections and discards the in-memory index. Accounts persist across restart. |
 
-Temporary-file cleanup is best effort if the filesystem refuses removal. A
-forced process kill interrupts cleanup and can leave temporary artifacts.
+A failed download leaves the share listing in place. The owner can withdraw
+it with `unshare NAME`. Logout or disconnect clears all listings for that
+session. The downloader can select another peer from the search results.

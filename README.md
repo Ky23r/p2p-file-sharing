@@ -73,6 +73,10 @@ then `download NUMBER` with the number shown for the desired peer. Search
 displays `Found <count>` before the numbered results. A completed download
 is saved under the requested filename in the download directory.
 
+The client announces its ID and peer port when it connects. After login it
+publishes any readable shares saved in its catalog. If a source is later
+deleted, the owner can remove its listing with `unshare NAME`.
+
 ## Project structure
 
 | Path | Contents |
@@ -81,17 +85,13 @@ is saved under the requested filename in the download directory.
 | `src/server/` | Control server, accounts, session index, and service log |
 | `src/common/`, `include/` | Shared protocol parsing and buffered TCP I/O |
 | `data/server/` | Default account and log location |
-| `tests/client/`, `tests/server/` | C and Python tests |
-| `docs/` | Protocol, error handling, and progress report |
-| `Makefile` | Builds `server`, `client`, and the test binaries |
+| `docs/` | Protocol, error handling, and task assignments |
+| `Makefile` | Builds `server` and `client` |
 
-## Verification and documentation
+## Documentation
 
-Run `make test` to build the programs and run the C and Python suites.
-The storage-permissions test runs when started as root and drops privileges
-before checking that the server refuses an unreadable account store.
-
-- [Protocol](docs/PROTOCOL.md) covers wire commands, reply codes, and state.
+- [Protocol specification](docs/PROTOCOL.md) defines the wire commands,
+  reply codes, and session and transfer flows.
 - [Error handling](docs/ERROR_HANDLING.md) covers failures and recovery.
-- [Progress report](docs/PROGRESS_REPORT.md) lists team assignments, completed
-  requirements, and verification results.
+- [Task assignments](docs/TASK_ASSIGNMENTS.md) lists team responsibilities and
+  completion status.

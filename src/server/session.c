@@ -35,24 +35,12 @@ static shared_file **find_file_link(session *client, const char *filename)
     return link;
 }
 
-static bool peer_active(const session *client)
-{
-    return client->authenticated && client->port != 0;
-}
-
-static session *find_peer(session_manager *manager, uint32_t id)
+static bool id_in_use(session_manager *manager, uint32_t id)
 {
     for (session *peer = manager->head; peer != NULL; peer = peer->next)
-        if (peer_active(peer) && peer->client_id == id)
-            return peer;
-    return NULL;
-}
-
-static enum session_result require_peer(const session *client)
-{
-    if (!client->authenticated)
-        return SESSION_UNAUTHORIZED;
-    return client->port != 0 ? SESSION_OK : SESSION_HELLO_REQUIRED;
+        if (peer->authenticated && peer->client_id == id)
+            return true;
+    return false;
 }
 
 int session_manager_init(session_manager *manager)
@@ -176,9 +164,10 @@ enum session_result session_login(session_manager *manager, session *client)
 {
     pthread_mutex_lock(&manager->mutex);
     enum session_result result = SESSION_OK;
-    bool staged = client->port != 0;
-    if (staged && find_peer(manager, client->client_id) != NULL)
-        result = SESSION_ID_IN_USE;
+    /* Login activates the stored endpoint. Logout releases the active ID
+     * while retaining the endpoint for a later login on this connection. */
+    if (client->port == 0 || id_in_use(manager, client->client_id))
+        result = SESSION_BAD_REQUEST;
     else
         client->authenticated = true;
     pthread_mutex_unlock(&manager->mutex);
@@ -202,12 +191,9 @@ enum session_result session_hello(session_manager *manager, session *client,
 {
     enum session_result result = SESSION_OK;
     pthread_mutex_lock(&manager->mutex);
-    session *holder = client->authenticated ? find_peer(manager, id) : NULL;
-    if (holder != NULL && holder != client) {
-        result = SESSION_ID_IN_USE;
+    if (client->port != 0) {
+        result = SESSION_BAD_REQUEST;
     } else {
-        if (peer_active(client) && client->client_id != id)
-            clear_files(client);
         client->client_id = id;
         client->port = port;
     }
@@ -219,19 +205,20 @@ enum session_result session_share(session_manager *manager, session *client,
                                   uint32_t id, const char *filename)
 {
     pthread_mutex_lock(&manager->mutex);
-    enum session_result result = require_peer(client);
-    if (result == SESSION_OK) {
-        if (id != client->client_id) {
-            result = SESSION_WRONG_CLIENT;
-        } else {
-            shared_file **link = find_file_link(client, filename);
+    enum session_result result = SESSION_OK;
+    if (!client->authenticated) {
+        result = SESSION_UNAUTHORIZED;
+    } else if (id != client->client_id) {
+        result = SESSION_BAD_REQUEST;
+    } else {
+        shared_file **link = find_file_link(client, filename);
+        if (*link == NULL) {
+            *link = malloc(sizeof(**link));
             if (*link == NULL) {
-                *link = malloc(sizeof(**link));
-                if (*link != NULL) {
-                    strcpy((*link)->filename, filename);
-                    (*link)->next = NULL;
-                } else
-                    result = SESSION_ERROR;
+                result = SESSION_ERROR;
+            } else {
+                strcpy((*link)->filename, filename);
+                (*link)->next = NULL;
             }
         }
     }
@@ -243,29 +230,11 @@ enum session_result session_unshare(session_manager *manager, session *client,
                                     const char *filename)
 {
     pthread_mutex_lock(&manager->mutex);
-    enum session_result result = require_peer(client);
+    enum session_result result = client->authenticated ? SESSION_OK : SESSION_UNAUTHORIZED;
     if (result == SESSION_OK) {
         shared_file **link = find_file_link(client, filename);
         if (*link != NULL)
             remove_file(link);
-    }
-    pthread_mutex_unlock(&manager->mutex);
-    return result;
-}
-
-enum session_result session_download_failure(session_manager *manager, session *client,
-                                              uint32_t id, const char *filename, bool stale)
-{
-    pthread_mutex_lock(&manager->mutex);
-    enum session_result result = require_peer(client);
-    if (result == SESSION_OK && stale) {
-        if (id != client->client_id) {
-            result = SESSION_WRONG_CLIENT;
-        } else {
-            shared_file **link = find_file_link(client, filename);
-            if (*link != NULL)
-                remove_file(link);
-        }
     }
     pthread_mutex_unlock(&manager->mutex);
     return result;
@@ -283,11 +252,11 @@ enum session_result session_search(session_manager *manager, session *client,
     *matches = NULL;
     *count = 0;
     pthread_mutex_lock(&manager->mutex);
-    enum session_result result = require_peer(client);
+    enum session_result result = client->authenticated ? SESSION_OK : SESSION_UNAUTHORIZED;
     if (result == SESSION_OK) {
         size_t found = 0;
         for (session *peer = manager->head; peer != NULL; peer = peer->next)
-            if (peer != client && peer_active(peer) && *find_file_link(peer, filename) != NULL)
+            if (peer != client && peer->authenticated && *find_file_link(peer, filename) != NULL)
                 found++;
         file_match *snapshot = found == 0 ? NULL : calloc(found, sizeof(*snapshot));
         if (found != 0 && snapshot == NULL) {
@@ -295,7 +264,7 @@ enum session_result session_search(session_manager *manager, session *client,
         } else {
             size_t i = 0;
             for (session *peer = manager->head; peer != NULL; peer = peer->next) {
-                if (peer == client || !peer_active(peer))
+                if (peer == client || !peer->authenticated)
                     continue;
                 shared_file *file = *find_file_link(peer, filename);
                 if (file == NULL)

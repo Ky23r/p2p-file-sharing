@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <sys/types.h>
 
+#define SOCKET_TIMEOUT_SECONDS 30
+
 typedef struct {
     int fd;
     unsigned char buffer[4096];
@@ -27,6 +29,8 @@ ssize_t send_all(int fd, const void *buffer, size_t size);
 /* Send a three-digit status followed by CRLF. Returns 0 or -1/errno. */
 int send_status(int fd, int status);
 
+/* Set the protocol's send and receive timeouts. Returns 0 or -1/errno. */
+int net_set_io_timeout(int fd);
 /* Enable TCP keepalive on a control socket. Returns 0 or -1/errno. */
 int net_enable_keepalive(int fd);
 

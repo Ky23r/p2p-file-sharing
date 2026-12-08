@@ -37,8 +37,7 @@ typedef struct {
 } file_match;
 
 enum session_result {
-    SESSION_OK, SESSION_UNAUTHORIZED, SESSION_ID_IN_USE, SESSION_HELLO_REQUIRED,
-    SESSION_WRONG_CLIENT, SESSION_ERROR
+    SESSION_OK, SESSION_BAD_REQUEST, SESSION_UNAUTHORIZED, SESSION_ERROR
 };
 int session_manager_init(session_manager *manager);
 void session_manager_destroy(session_manager *manager);
@@ -66,9 +65,6 @@ enum session_result session_share(session_manager *manager, session *client,
                                   uint32_t id, const char *filename);
 enum session_result session_unshare(session_manager *manager, session *client,
                                     const char *filename);
-/* Stale reports can only withdraw a share from the reporting session. */
-enum session_result session_download_failure(session_manager *manager, session *client,
-                                              uint32_t id, const char *filename, bool stale);
 /* Excludes the requester. Caller frees the snapshot. Zero results sets matches=NULL and count=0.
  * Snapshot records remain valid after their owning sessions disconnect.
  */

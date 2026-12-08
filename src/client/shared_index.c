@@ -328,9 +328,3 @@ int shared_index_open(SharedIndex *index, const char *name)
     pthread_mutex_unlock(&index->mutex);
     return fd;
 }
-
-bool shared_file_stale(int error)
-{
-    return error == ESTALE || error == ENOENT || error == ENOTDIR ||
-           error == ELOOP || error == EINVAL || error == EACCES;
-}

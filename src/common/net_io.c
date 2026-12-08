@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 
 ssize_t send_all(int fd, const void *buffer, size_t size)
 {
@@ -44,6 +45,14 @@ int send_status(int fd, int status)
     }
     snprintf(line, sizeof(line), "%d\r\n", status);
     return send_all(fd, line, sizeof(line) - 1) < 0 ? -1 : 0;
+}
+
+int net_set_io_timeout(int fd)
+{
+    const struct timeval timeout = {SOCKET_TIMEOUT_SECONDS, 0};
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0)
+        return -1;
+    return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 }
 
 int net_enable_keepalive(int fd)

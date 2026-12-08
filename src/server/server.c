@@ -19,11 +19,9 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <unistd.h>
 
 #define DEFAULT_ACCOUNTS "data/server/accounts.db"
-#define SOCKET_TIMEOUT_SECONDS 30
 
 typedef struct {
     auth_store auth;
@@ -91,19 +89,18 @@ static int session_response(enum session_result result)
 {
     switch (result) {
     case SESSION_OK: return STATUS_OK;
+    case SESSION_BAD_REQUEST: return STATUS_BAD_REQUEST;
     case SESSION_UNAUTHORIZED: return STATUS_UNAUTHORIZED;
-    case SESSION_ID_IN_USE: return STATUS_CONFLICT;
-    case SESSION_WRONG_CLIENT:
-    case SESSION_HELLO_REQUIRED: return STATUS_FORBIDDEN;
-    default: return STATUS_INTERNAL_ERROR;
+    case SESSION_ERROR: return STATUS_INTERNAL_ERROR;
     }
+    return STATUS_INTERNAL_ERROR;
 }
 
 static int dispatch(server_state *server, session *client, const char *command,
                     char *line, size_t length, file_match **matches, size_t *match_count,
                     const char **username, char *detail, size_t detail_capacity)
 {
-    char *args[4];
+    char *args[3];
     size_t count = protocol_tokens(line, length, args, sizeof(args) / sizeof(args[0]));
     if (count == 0)
         return STATUS_BAD_REQUEST;
@@ -150,20 +147,6 @@ static int dispatch(server_state *server, session *client, const char *command,
         enum session_result result = session_share(&server->sessions, client, id, args[2]);
         if (result == SESSION_OK)
             snprintf(detail, detail_capacity, "client_id=%" PRIu32 " filename=%s", id, args[2]);
-        return session_response(result);
-    }
-    if (strcmp(command, CMD_FAIL) == 0) {
-        uint32_t id;
-        if (count != 4 || !decimal(args[1], UINT32_MAX, &id) ||
-            !protocol_decode_filename(args[2], decoded, sizeof(decoded)))
-            return STATUS_BAD_REQUEST;
-        int code = protocol_status(args[3], strlen(args[3]));
-        if (code != STATUS_NOT_FOUND && code != STATUS_UNAVAILABLE)
-            return STATUS_BAD_REQUEST;
-        enum session_result result = session_download_failure(&server->sessions, client, id, args[2],
-                                                              code == STATUS_NOT_FOUND);
-        if (result == SESSION_OK)
-            snprintf(detail, detail_capacity, "client_id=%" PRIu32 " filename=%s code=%s", id, args[2], args[3]);
         return session_response(result);
     }
     if (strcmp(command, CMD_UNSHARE) == 0 || strcmp(command, CMD_SEARCH) == 0) {
@@ -313,13 +296,12 @@ static void accept_client(int listener, server_state *server)
         }
         return;
     }
-    struct timeval timeout = {SOCKET_TIMEOUT_SECONDS, 0};
     char ip[INET_ADDRSTRLEN];
-    if (fd_flags(fd, false) != 0 ||
+    if (net_set_io_timeout(fd) != 0 ||
+        fd_flags(fd, false) != 0 ||
         net_enable_keepalive(fd) != 0 ||
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0 ||
         inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip)) == NULL) {
+        (void)send_status(fd, STATUS_UNAVAILABLE);
         close(fd);
         return;
     }

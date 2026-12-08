@@ -28,8 +28,6 @@ struct PeerServer {
     bool stopping;
     size_t started;
     SharedIndex *index;
-    UploadFailureHandler report_failure;
-    void *context;
     UploadWorker workers[UPLOAD_WORKERS];
 };
 
@@ -65,33 +63,50 @@ static ssize_t read_chunk(int source, unsigned char buffer[FILE_CHUNK_MAX])
     return count;
 }
 
-static bool send_file(int peer, int source)
+static void send_file(int peer, int source)
 {
     if (send_status(peer, STATUS_OK) < 0)
-        return false;
+        return;
 
     /* Read one chunk ahead to mark the last payload using the source's EOF. */
     unsigned char chunks[2][FILE_CHUNK_MAX];
     size_t current = 0;
     ssize_t bytes = read_chunk(source, chunks[current]);
     if (bytes < 0)
-        return false;
+        return;
     for (;;) {
         size_t next = 1 - current;
         ssize_t following = bytes == 0 ? 0 : read_chunk(source, chunks[next]);
         if (following < 0)
-            return false;
+            return;
         bool final = following == 0;
         char header[32];
         int length = snprintf(header, sizeof(header), "%s %zd" CRLF,
                               final ? FILE_END_TAG : FILE_DATA_TAG, bytes);
         if (send_all(peer, header, (size_t)length) < 0 ||
             send_all(peer, chunks[current], (size_t)bytes) < 0)
-            return false;
+            return;
         if (final)
-            return true;
+            return;
         current = next;
         bytes = following;
+    }
+}
+
+static int source_error_status(int error)
+{
+    switch (error) {
+    case ENODATA: /* No active share. */
+    case ESTALE:
+    case ENOENT:
+    case ENOTDIR:
+    case ELOOP:
+    case EINVAL:
+    case EACCES:
+    case EPERM:
+        return STATUS_NOT_FOUND;
+    default:
+        return STATUS_UNAVAILABLE;
     }
 }
 
@@ -115,17 +130,11 @@ static void serve_file(int fd, PeerServer *server)
     }
     int source = shared_index_open(server->index, name);
     if (source < 0) {
-        int status = errno;
-        bool stale = shared_file_stale(status);
-        (void)send_status(fd, stale || status == ENODATA ? STATUS_NOT_FOUND : STATUS_UNAVAILABLE);
-        if (status != ENODATA && server->report_failure != NULL)
-            server->report_failure(server->context, name, stale);
+        (void)send_status(fd, source_error_status(errno));
         return;
     }
-    bool sent = send_file(fd, source);
+    send_file(fd, source);
     close(source);
-    if (!sent && server->report_failure != NULL)
-        server->report_failure(server->context, name, false);
 }
 
 static void *upload_loop(void *argument)
@@ -153,7 +162,7 @@ static void *upload_loop(void *argument)
         }
         worker->fd = fd;
         pthread_mutex_unlock(&server->mutex);
-        if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && file_socket_timeout(fd) == 0)
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && net_set_io_timeout(fd) == 0)
             serve_file(fd, server);
         pthread_mutex_lock(&server->mutex);
         close(fd);
@@ -163,16 +172,13 @@ static void *upload_loop(void *argument)
     return NULL;
 }
 
-PeerServer *peer_server_start(int listener, SharedIndex *index,
-                              UploadFailureHandler report_failure, void *context)
+PeerServer *peer_server_start(int listener, SharedIndex *index)
 {
     PeerServer *server = calloc(1, sizeof(*server));
     if (server == NULL)
         return NULL;
     server->listener = listener;
     server->index = index;
-    server->report_failure = report_failure;
-    server->context = context;
     int error = pthread_mutex_init(&server->mutex, NULL);
     if (error != 0) {
         free(server);

@@ -47,7 +47,5 @@ int shared_file_open(const char *path);
  * -1/errno (ENODATA for an inactive share, or the source open error).
  */
 int shared_index_open(SharedIndex *index, const char *name);
-/* Whether a source open error confirms an announced file is stale. */
-bool shared_file_stale(int error);
 
 #endif

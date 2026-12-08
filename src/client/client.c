@@ -373,22 +373,21 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IOLBF, 0);
     /* Input polling must see every byte, including redirected multi-line input. */
     setvbuf(stdin, NULL, _IONBF, 0);
-    server = client_session_start(fd, id, index, options.downloads, signals);
-    if (server == NULL) {
-        perror("Starting control session");
-        goto cleanup;
-    }
-    peers = peer_server_start(peer_listener, index, client_report_upload_failure, server);
+    peers = peer_server_start(peer_listener, index);
     if (peers == NULL) {
         perror("Starting peer workers");
         goto cleanup;
     }
-    if (client_stage_hello(server, options.peer_port) == REQUEST_OK)
-        result = run_client(server, id, options.peer_port, signals);
+    server = client_session_start(fd, id, options.peer_port, index, options.downloads, signals);
+    if (server == NULL) {
+        if (errno != EPROTO)
+            perror("Starting control session");
+        goto cleanup;
+    }
+    result = run_client(server, id, options.peer_port, signals);
 cleanup:
-    client_session_interrupt(server);
-    peer_server_stop(peers);
     client_session_stop(server);
+    peer_server_stop(peers);
     client_signals_close_socket(signals, fd);
     shared_index_destroy(index);
     if (peer_listener >= 0)

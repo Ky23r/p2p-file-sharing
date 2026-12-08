@@ -10,14 +10,11 @@
 int open_peer_listener(uint16_t port);
 
 typedef struct PeerServer PeerServer;
-typedef void (*UploadFailureHandler)(void *context, const char *name, bool check_stale);
-/* Start bounded upload workers, borrowing listener, index, and context until stop.
- * The optional handler reports failures serving an advertised file. Returns
- * owned worker state or NULL/errno. Sets listener nonblocking, including possibly
+/* Start bounded upload workers, borrowing listener and index until stop.
+ * Returns owned worker state or NULL/errno. Sets listener nonblocking, possibly
  * on failure; never closes that caller-owned listener or destroys the index.
  */
-PeerServer *peer_server_start(int listener, SharedIndex *index,
-                              UploadFailureHandler report_failure, void *context);
+PeerServer *peer_server_start(int listener, SharedIndex *index);
 /* Interrupt active sockets, join every worker, and free state. NULL is safe.
  * Owner-thread operation: do not call concurrently with another stop.
  */

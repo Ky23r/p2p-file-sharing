@@ -12,10 +12,9 @@
 #define FILE_NAME_HEX_CAP (2U * FILE_NAME_CAP)
 #define FILE_NAME_TOKEN_CAP (PROTOCOL_FILENAME_TOKEN_MAX + 1U)
 #define FILE_PATH_CAP PATH_MAX
-#define FILE_TIMEOUT_SECONDS 30
 #define FILE_CHUNK_MAX 65536U
 /* Longest peer line is GET with a fully escaped basename. Count bytes before LF. */
-#define FILE_PEER_LINE_MAX (sizeof("GET " CRLF) - 2U + PROTOCOL_FILENAME_TOKEN_MAX)
+#define FILE_PEER_LINE_MAX (sizeof(CMD_GET " " CRLF) - 2U + PROTOCOL_FILENAME_TOKEN_MAX)
 #define FILE_DATA_TAG "<data>"
 #define FILE_END_TAG "<end>"
 
@@ -45,9 +44,4 @@ bool file_name_decode(const char *encoded, char name[FILE_NAME_CAP]);
  * the controller alive until closing the socket. NULL disables cancellation.
  */
 int file_connect(const char *ip, uint16_t port, ClientSignals *signals);
-/* Set receive/send inactivity timeouts on borrowed fd; 0 or -1/errno. Does not
- * close it, including after a partially applied timeout configuration.
- */
-int file_socket_timeout(int fd);
-
 #endif

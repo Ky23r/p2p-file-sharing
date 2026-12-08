@@ -130,7 +130,12 @@ enum download_result download_file(const FileSearchResult *result, const char *n
     int code = protocol_status(header, header_length);
     if (code != STATUS_OK) {
         result_code = code == STATUS_NOT_FOUND ? DOWNLOAD_NOT_FOUND : DOWNLOAD_TRANSFER_FAILED;
-        errno = code == STATUS_NOT_FOUND ? ENOENT : code == STATUS_UNAVAILABLE ? EAGAIN : EPROTO;
+        switch (code) {
+        case STATUS_BAD_REQUEST: errno = EINVAL; break;
+        case STATUS_NOT_FOUND: errno = ENOENT; break;
+        case STATUS_UNAVAILABLE: errno = EAGAIN; break;
+        default: errno = EPROTO; break;
+        }
         goto finish;
     }
     for (;;) {

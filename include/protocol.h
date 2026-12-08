@@ -7,7 +7,6 @@ enum protocol_status {
     STATUS_OK = 200,
     STATUS_BAD_REQUEST = 400,
     STATUS_UNAUTHORIZED = 401,
-    STATUS_FORBIDDEN = 403,
     STATUS_NOT_FOUND = 404,
     STATUS_CONFLICT = 409,
     STATUS_INTERNAL_ERROR = 500,
@@ -21,7 +20,6 @@ enum protocol_status {
 #define CMD_SHARE "SHARE"
 #define CMD_UNSHARE "UNSHARE"
 #define CMD_SEARCH "SEARCH"
-#define CMD_FAIL "FAIL"
 #define CMD_GET "GET"
 
 #define PASSWORD_MIN 8U

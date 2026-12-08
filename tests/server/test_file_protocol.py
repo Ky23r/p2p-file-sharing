@@ -29,8 +29,8 @@ class FileProtocolTests(unittest.TestCase):
     def peer(self, client_id, port=9001):
         client = self.server.connect()
         self.addCleanup(client.close)
-        self.assertEqual(client.command(f"LOGIN alice {PASSWORD}"), b"200")
         self.assertEqual(client.command(f"HELLO {client_id} {port}"), b"200")
+        self.assertEqual(client.command(f"LOGIN alice {PASSWORD}"), b"200")
         return client
 
     def search(self, client, filename="notes.txt"):
@@ -46,13 +46,14 @@ class FileProtocolTests(unittest.TestCase):
 
     def test_authentication_hello_and_validation_precedence(self):
         with self.server.connect() as client:
-            commands = ["SHARE 20 notes.txt", "UNSHARE notes.txt", "SEARCH notes.txt",
-                        "FAIL 20 notes.txt 503", "FAIL 20 notes.txt 404"]
+            commands = ["SHARE 21 notes.txt", "UNSHARE notes.txt", "SEARCH notes.txt"]
+            for command in ("SHARE x notes.txt", "UNSHARE", "SEARCH ../bad"):
+                self.assertEqual(client.command(command), b"400")
             for command in commands:
                 self.assertEqual(client.command(command), b"401")
+            self.assertEqual(client.command(f"LOGIN alice {PASSWORD}"), b"400")
+            self.assertEqual(client.command("HELLO 21 9021"), b"200")
             self.assertEqual(client.command(f"LOGIN alice {PASSWORD}"), b"200")
-            for command in commands:
-                self.assertEqual(client.command(command), b"403")
             self.assertEqual(client.command("SHARE 20 ../bad"), b"400")
 
     def test_startup_hello_stages_identity_until_login(self):
@@ -62,9 +63,9 @@ class FileProtocolTests(unittest.TestCase):
             self.assertEqual(first.command("LOGIN alice WrongPass!"), b"401")
             self.assertEqual(second.command("HELLO 30 9031"), b"200")
             self.assertEqual(second.command(f"LOGIN alice {PASSWORD}"), b"200")
-            self.assertEqual(first.command(f"LOGIN alice {PASSWORD}"), b"409")
+            self.assertEqual(first.command(f"LOGIN alice {PASSWORD}"), b"400")
             self.assertEqual(first.command("SEARCH notes.txt"), b"401")
-            self.assertEqual(second.command("SHARE 31 notes.txt"), b"403")
+            self.assertEqual(second.command("SHARE 31 notes.txt"), b"400")
             self.assertEqual(second.command("SHARE 30 notes.txt"), b"200")
             self.assertEqual(self.search(self.viewer)[0][2], b"9031")
             self.assertEqual(second.command("LOGOUT"), b"200")
@@ -95,20 +96,10 @@ class FileProtocolTests(unittest.TestCase):
         self.assertEqual(self.search(self.viewer, "notes"), [])
         self.assertEqual(self.search(self.viewer, "%2A"), [])
 
-    def test_only_confirmed_owner_failure_withdraws_a_share(self):
-        backup = self.peer(30)
-        for client, identity in ((self.owner, 20), (backup, 30)):
-            self.assertEqual(client.command(f"SHARE {identity} notes.txt"), b"200")
-
-        self.assertEqual(self.viewer.command("FAIL 20 notes.txt 404"),
-                         b"403")
-        self.assertEqual(self.viewer.command("FAIL 20 notes.txt 503"), b"200")
-        self.assertEqual(self.owner.command("FAIL 20 notes.txt 503"), b"200")
-        self.assertEqual([int(row[0]) for row in self.search(self.viewer)], [20, 30])
-
-        self.assertEqual(self.owner.command("fAiL 20 notes.txt 404"), b"200")
-        self.assertEqual(self.owner.command("FAIL 20 notes.txt 404"), b"200")
-        self.assertEqual([int(row[0]) for row in self.search(self.viewer)], [30])
+    def test_unknown_request_is_rejected_without_withdrawing_share(self):
+        self.assertEqual(self.owner.command("SHARE 20 notes.txt"), b"200")
+        self.assertEqual(self.owner.command("NOPE notes.txt"), b"400")
+        self.assertEqual([int(row[0]) for row in self.search(self.viewer)], [20])
 
     def test_encoded_filename_and_maximum_length(self):
         for name in ("my%20notes.txt", "100%25.txt", "a%2Bb.txt", "b%C3%A1o%20c%C3%A1o.txt", "%20" * 255):
@@ -124,9 +115,7 @@ class FileProtocolTests(unittest.TestCase):
         cases += ["SHARE", "SHARE notes.txt", "SHARE notes.txt 1", "SHARE 20 notes.txt 1 extra",
                   "SEARCH", "SEARCH a b",
                   "UNSHARE", "UNSHARE a b",
-                  "SHARE  20 notes.txt 1", "SHARE 20 notes.txt 1 ",
-                  "FAIL 20 notes.txt", "FAIL 20 notes.txt 500", "FAIL 20 notes.txt 0450",
-                  "FAIL -1 notes.txt 503", "FAIL 20 ../notes.txt 404", "FAIL 20 notes.txt 404 extra"]
+                  "SHARE  20 notes.txt 1", "SHARE 20 notes.txt 1 "]
         for request in cases:
             with self.subTest(request=request[:80]):
                 self.assertEqual(self.owner.command(request), b"400")
@@ -142,16 +131,11 @@ class FileProtocolTests(unittest.TestCase):
         self.assertEqual(self.owner.command("UNSHARE file0"), b"200")
         self.assertEqual(self.owner.command("SHARE 20 extra"), b"200")
 
-    def test_hello_updates_and_rejected_identity_preserve_shares(self):
+    def test_repeated_hello_preserves_endpoint_and_shares(self):
         self.assertEqual(self.owner.command("SHARE 20 notes.txt"), b"200")
-        self.assertEqual(self.owner.command("HELLO 20 9999"), b"200")
-        self.assertEqual(self.search(self.viewer)[0][2], b"9999")
-        self.assertEqual(self.owner.command("HELLO 10 8000"), b"409")
-        self.assertEqual(self.search(self.viewer)[0][2], b"9999")
-        self.assertEqual(self.owner.command("HELLO 30 8000"), b"200")
-        self.assertEqual(self.search(self.viewer), [])
-        self.assertEqual(self.owner.command("SHARE 30 notes.txt"), b"200")
-        self.assertEqual(self.search(self.viewer)[0][0], b"30")
+        for request in ("HELLO 20 9999", "HELLO 10 8000", "HELLO 30 8000"):
+            self.assertEqual(self.owner.command(request), b"400")
+            self.assertEqual(self.search(self.viewer), [[b"20", b"127.0.0.1", b"9020"]])
 
     def test_logout_clears_shares_and_retains_announcement_for_relogin(self):
         self.assertEqual(self.owner.command("SHARE 20 notes.txt"), b"200")
@@ -212,11 +196,11 @@ class FileProtocolTests(unittest.TestCase):
             if index % 2:
                 self.assertEqual(client.command("LOGOUT"), b"200")
             else:
-                self.assertEqual(client.command(f"HELLO {index + 200} 9999"), b"200")
+                client.close()
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(peers)) as pool:
             list(pool.map(worker, enumerate(peers)))
-        self.assertEqual([int(row[0]) for row in self.search(self.viewer)], [20])
+        eventually(lambda: [int(row[0]) for row in self.search(self.viewer)] == [20])
 
     def test_log_is_private_append_only_and_excludes_credentials_and_raw_input(self):
         marker = "NeverLogThis!"

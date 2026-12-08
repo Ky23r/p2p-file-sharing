@@ -1,4 +1,5 @@
 #include "file_protocol.h"
+#include "net_io.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -6,7 +7,6 @@
 #include <poll.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/time.h>
 #include <unistd.h>
 
 bool file_hex_encode(const char *text, char *encoded, size_t capacity)
@@ -54,14 +54,6 @@ bool file_name_decode(const char *encoded, char name[FILE_NAME_CAP])
     return file_hex_decode(encoded, name, FILE_NAME_CAP) && protocol_valid_filename(name);
 }
 
-int file_socket_timeout(int fd)
-{
-    const struct timeval timeout = {FILE_TIMEOUT_SECONDS, 0};
-    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0)
-        return -1;
-    return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-}
-
 int file_connect(const char *ip, uint16_t port, ClientSignals *signals)
 {
     struct sockaddr_in address = {0};
@@ -81,7 +73,7 @@ int file_connect(const char *ip, uint16_t port, ClientSignals *signals)
         return -1;
     }
     int flags = fcntl(fd, F_GETFL);
-    if (flags < 0 || file_socket_timeout(fd) != 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0)
+    if (flags < 0 || net_set_io_timeout(fd) != 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0)
         goto fail;
     if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
         if (errno != EINPROGRESS)
@@ -91,7 +83,7 @@ int file_connect(const char *ip, uint16_t port, ClientSignals *signals)
         };
         int ready;
         do {
-            ready = poll(descriptors, 2, FILE_TIMEOUT_SECONDS * 1000);
+            ready = poll(descriptors, 2, SOCKET_TIMEOUT_SECONDS * 1000);
         } while (ready < 0 && errno == EINTR && client_signals_number(signals) == 0);
         if (client_signals_number(signals) != 0) {
             errno = ECANCELED;

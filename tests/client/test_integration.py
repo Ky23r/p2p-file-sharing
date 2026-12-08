@@ -94,8 +94,8 @@ class ClientServerIntegrationTests(unittest.TestCase):
     def test_idle_connections_survive_while_partial_request_times_out(self):
         self.share("idle.bin", b"data")
         with self.server.connect() as stalled:
-            self.assertEqual(stalled.command(f"LOGIN alice {PASSWORD}"), b"200")
             self.assertEqual(stalled.command("HELLO 90 9090"), b"200")
+            self.assertEqual(stalled.command(f"LOGIN alice {PASSWORD}"), b"200")
             self.assertEqual(stalled.command("SHARE 90 stalled.bin"), b"200")
             stalled.socket.settimeout(40)
             stalled.socket.sendall(b"SEARCH unfinished")
@@ -112,12 +112,12 @@ class ClientServerIntegrationTests(unittest.TestCase):
     def advertised_peer(self, filename, identity=90):
         peer = self.server.connect()
         self.addCleanup(peer.close)
-        self.assertEqual(peer.command(f"LOGIN alice {PASSWORD}"), b"200")
         unavailable = socket.socket()
         self.addCleanup(unavailable.close)
         unavailable.bind(("127.0.0.1", 0))
         port = unavailable.getsockname()[1]  # Reserved without listening: connections are refused.
         self.assertEqual(peer.command(f"HELLO {identity} {port}"), b"200")
+        self.assertEqual(peer.command(f"LOGIN alice {PASSWORD}"), b"200")
         self.assertEqual(peer.command(f"SHARE {identity} {filename}"), b"200")
         return peer, port
 
@@ -130,12 +130,10 @@ class ClientServerIntegrationTests(unittest.TestCase):
         self.assertEqual(self.search(self.viewer, name),
                          [self.expected_row(name, identity=90, port=port)])
         self.assertIn("could not connect", self.viewer.errors())
-        log = self.server.accounts.with_suffix(".db.log").read_text()
-        self.assertIn(f"command=FAIL result=200 client_id=90 filename={token} code=503", log)
         self.assertFalse((self.viewer.directory / name).exists())
         self.assertEqual(list(self.viewer.directory.glob(".p2p-download-*")), [])
 
-    def test_owner_withdraws_only_its_stale_share(self):
+    def test_missing_source_remains_listed_until_owner_unshares(self):
         backup = self.client("backup", 30)
         backup.login()
         for name in ("missing.bin", "symlink.bin"):
@@ -153,16 +151,14 @@ class ClientServerIntegrationTests(unittest.TestCase):
                 source.unlink()
                 if name == "symlink.bin":
                     source.symlink_to(backup.directory / name)
-                with socket.create_connection(("127.0.0.1", self.owner.peer_port), timeout=4) as peer:
-                    peer.sendall(f"GET {name}\r\n".encode())
-                    with peer.makefile("rb") as reply:
-                        self.assertEqual(reply.read(), b"404\r\n")
-
+                self.viewer.send("download 1")
+                self.assertEqual(self.search(self.viewer, name), initial_rows)
+                self.assertIn(f"Download {name}: file unavailable", self.viewer.errors())
+                self.assertFalse((self.viewer.directory / name).exists())
+                self.assertEqual(list(self.viewer.directory.glob(".p2p-download-*")), [])
+                self.owner.send("unshare " + name)
+                self.owner.expect("Unshared")
                 self.assertEqual(self.search(self.viewer, name), [backup_row])
-                self.owner.send("shares")
-                self.owner.expect(f"{name} (pending)")
-                log = self.server.accounts.with_suffix(".db.log").read_text()
-                self.assertIn(f"command=FAIL result=200 client_id=20 filename={name} code=404", log)
                 self.viewer.send("download 1")
                 self.viewer.expect("Downloaded " + name)
                 self.assertEqual((self.viewer.directory / name).read_bytes(), b"backup")
@@ -173,7 +169,7 @@ class ClientServerIntegrationTests(unittest.TestCase):
                 self.owner.send("unshare " + name)
                 self.owner.expect("Unshared")
 
-    def test_source_read_failure_is_reported_without_withdrawing(self):
+    def test_source_read_failure_ends_peer_stream_without_withdrawing(self):
         # Linux exposes this as a regular file, but offset zero is unmapped.
         self.owner.send("share /proc/self/mem")
         self.owner.expect("Shared")
@@ -181,8 +177,6 @@ class ClientServerIntegrationTests(unittest.TestCase):
             peer.sendall(b"GET mem\r\n")
             with peer.makefile("rb") as reply:
                 self.assertEqual(reply.read(), b"200\r\n")
-        log = self.server.accounts.with_suffix(".db.log").read_text()
-        self.assertIn("command=FAIL result=200 client_id=20 filename=mem code=503", log)
         self.assertEqual(self.search(self.viewer, "mem"), [self.expected_row("mem")])
 
     def test_search_accepts_maximum_client_id(self):

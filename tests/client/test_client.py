@@ -344,6 +344,7 @@ class ClientFileTests(unittest.TestCase):
             (b"200 CHUNKED extra\r\n", "transfer failed"),
             (header + b"<end> -4\r\n", "transfer failed"),
             (header + b"<end> 18446744073709551616\r\n", "transfer failed"),
+            (b"400\r\n", "transfer failed"),
             (b"404\r\n", "file unavailable"),
             (b"503\r\n", "transfer failed"),
             (b"550 Other rejection\r\n", "transfer failed"),
@@ -363,7 +364,8 @@ class ClientFileTests(unittest.TestCase):
                 self.assertFalse((client.directory / "file.bin").exists())
                 self.assertEqual(list(client.directory.glob(".p2p-download-*")), [])
         with self.server.lock:
-            self.assertEqual(self.server.requests.count(b"FAIL 90 file.bin 503\r\n"), len(cases))
+            commands = [line.split()[0] for line in self.server.requests]
+            self.assertEqual(commands, [b"HELLO", b"LOGIN"] + [b"SEARCH"] * (2 * len(cases)))
 
     def test_refused_peer_connection_keeps_control_usable(self):
         client = self.client()
@@ -396,7 +398,8 @@ class ClientFileTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"keep target")
         self.assertEqual(list(client.directory.glob(".p2p-download-*")), [])
         with self.server.lock:
-            self.assertNotIn(b"FAIL 90 file.bin 503\r\n", self.server.requests)
+            commands = [line.split()[0] for line in self.server.requests]
+            self.assertEqual(commands, [b"HELLO"] + [b"LOGIN", b"SEARCH", b"LOGOUT"] * 2)
 
     def test_logout_relogin_and_restart_republish_local_catalog(self):
         client = self.client()
@@ -446,6 +449,15 @@ class ClientFileTests(unittest.TestCase):
         for request in (b"GET file.bin\n", b"GET\x00 x\r\n", b"PUT file.bin\r\n",
                         b"PUT a b c d e\r\n", b"SEARCH file.bin\r\n"):
             self.assertEqual(self.peer_get(client, "file.bin", request), b"400\r\n")
+        longest = "%" * 255
+        self.share(client, longest, b"data")
+        request = b"GET " + b"%25" * 255
+        self.assertEqual(self.peer_get(client, longest, request + b"\r\n"), single_frame_reply(b"data"))
+        self.assertEqual(self.peer_get(client, longest, request + b"a\r\n"), b"400\r\n")
+        with socket.create_connection(("127.0.0.1", client.peer_port), timeout=4) as peer:
+            peer.sendall(b"GET file.bin\r")
+            peer.shutdown(socket.SHUT_WR)
+            self.assertEqual(peer.recv(1), b"")
         source = client.directory / "file.bin"
         source.write_bytes(b"changed size")
         self.assertEqual(self.peer_get(client, "file.bin"), single_frame_reply(b"changed size"))
@@ -464,6 +476,7 @@ class ClientFileTests(unittest.TestCase):
         two = b"200 2\r\n"
         responses = [b"200\r\n", b"200 0\n", b"200 0\x00bad\r\n", b"200 -1\r\n",
                      b"200 18446744073709551616\r\n", b"200 0 extra\r\n", b"250 0\r\n",
+                     b"404\r\n", b"409\r\n", b"503\r\n", b"599\r\n",
                      two + row + row, two + row + b"9 127.0.0.1 9001\r\n",
                      one + row.replace(b"127.0.0.1", b"999.1.1.1"),
                      one + row.replace(b"9001", b"0"), one + row.replace(b"9001", b"9001 extra"),
@@ -489,12 +502,12 @@ class ClientFileTests(unittest.TestCase):
         client.expect(None)
         self.assertEqual(client.process.wait(timeout=5), 1)
 
-    def test_terminal_search_error_preserves_control_session(self):
+    def test_search_server_error_preserves_control_session(self):
         client = self.client()
         client.login()
-        self.server.search_response = b"403\r\n"
+        self.server.search_response = b"500\r\n"
         client.send("search file.bin")
-        client.expect("Request not allowed")
+        client.expect("Server error")
         self.server.search_response = b"200 0\r\n"
         client.send("search file.bin")
         self.assertEqual(client.search_results(), [])
@@ -529,26 +542,26 @@ class ClientFileTests(unittest.TestCase):
         client.send("quit")
         self.assertEqual(client.process.wait(timeout=5), 0)
 
-    def test_quit_interrupts_a_stalled_stale_share_withdrawal(self):
+    def test_missing_source_reply_does_not_depend_on_control(self):
         client = self.client()
         client.login()
         self.share(client, "file.bin", b"data")
         (client.directory / "file.bin").unlink()
 
         with self.server.lock:
-            with socket.create_connection(("127.0.0.1", client.peer_port), timeout=4) as peer:
-                peer.sendall(b"GET file.bin\r\n")
-                self.assertTrue(self.server.failure_received.wait(timeout=4))
-                client.send("quit")
-                self.assertEqual(client.process.wait(timeout=5), 0)
+            self.assertEqual(self.peer_get(client, "file.bin"), b"404\r\n")
+            commands = [line.split()[0] for line in self.server.requests]
+            self.assertEqual(commands, [b"HELLO", b"LOGIN", b"SHARE"])
+        client.send("logout")
+        client.expect("Logged out")
 
     def test_rejected_logout_keeps_announced_files_available(self):
         client = self.client()
         client.login()
         self.share(client, "file.bin", b"data")
-        self.server.logout_response = b"500\r\n"
+        self.server.logout_response = b"400\r\n"
         client.send("logout")
-        client.expect("Server error")
+        client.expect("Invalid request")
         self.assertEqual(self.peer_get(client, "file.bin"), single_frame_reply(b"data"))
 
     def test_selects_between_peers_with_same_filename(self):
@@ -630,44 +643,22 @@ class ClientFileTests(unittest.TestCase):
         client.expect("Unshared")
         self.assertEqual(catalog.read_bytes(), b"")
 
-    def test_unshare_retries_a_rejected_withdrawal_while_idle(self):
-        first, second = self.client(), self.client()
-        first.login()
-        second.login()
-        self.share(first, "file.bin", b"first")
-        self.share(second, "file.bin", b"second")
-        self.server.unshare_rejections = [b"500\r\n"]
-
-        first.send("unshare file.bin")
-        first.expect("Server error")
-        self.assertEqual((first.directory / "index.txt").read_bytes(), b"")
-        self.assertEqual(self.peer_get(first, "file.bin"), b"404\r\n")
-
-        deadline = time.monotonic() + 13
-        while time.monotonic() < deadline:
-            with self.server.lock:
-                if b"file.bin" not in self.server.peers[1][2]:
-                    self.assertIn(b"file.bin", self.server.peers[2][2])
-                    self.assertEqual(sum(line.startswith(b"HELLO ") for line in self.server.requests), 2)
-                    return
-            time.sleep(0.02)
-        self.fail("The idle client did not retry UNSHARE")
-
-    def test_reshare_cancels_a_pending_withdrawal_of_the_same_name(self):
+    def test_unshare_can_be_repeated_after_a_rejection(self):
         client = self.client()
         client.login()
-        self.share(client, "file.bin", b"old")
-        self.server.unshare_rejections = [b"500\r\n"]
+        self.share(client, "file.bin", b"data")
+        self.server.unshare_response = b"400\r\n"
         client.send("unshare file.bin")
-        client.expect("Server error")
+        client.expect("Invalid request")
         self.assertEqual((client.directory / "index.txt").read_bytes(), b"")
+        self.assertEqual(self.peer_get(client, "file.bin"), b"404\r\n")
 
-        self.share(client, "file.bin", b"new data")
-        time.sleep(11)
+        self.server.unshare_response = b"200\r\n"
+        client.send("unshare file.bin")
+        client.expect("Unshared")
         with self.server.lock:
-            self.assertEqual(self.server.requests.count(b"UNSHARE file.bin\r\n"), 1)
-            self.assertIn(b"file.bin", self.server.peers[1][2])
-        self.assertEqual(self.peer_get(client, "file.bin"), single_frame_reply(b"new data"))
+            self.assertEqual(self.server.requests.count(b"UNSHARE file.bin\r\n"), 2)
+            self.assertNotIn(b"file.bin", self.server.peers[1][2])
 
     def test_lost_unshare_reply_does_not_republish_after_restart(self):
         client = self.client()
