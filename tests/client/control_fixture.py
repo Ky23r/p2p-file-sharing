@@ -1,8 +1,5 @@
 """Controllable replies for client discovery and error-handling tests."""
 
-from dataclasses import dataclass
-from hashlib import sha256
-import re
 import socketserver
 import threading
 from urllib.parse import quote
@@ -12,17 +9,8 @@ def filename_token(name):
     return quote(name, safe="")
 
 
-def search_row(identity, port, revision, contents):
-    return (f"{identity} 127.0.0.1 {port} {revision} {len(contents)} "
-            f"{sha256(contents).hexdigest()}\r\n").encode()
-
-
-@dataclass
-class Share:
-    revision: int
-    size: int
-    digest: str
-    ready: bool = False
+def search_row(identity, port):
+    return f"{identity} 127.0.0.1 {port}\r\n".encode()
 
 
 class ControlFixture:
@@ -30,13 +18,12 @@ class ControlFixture:
         self.lock = threading.Condition()
         self.peers = {}
         self.requests = []
-        self.next_revision = 1
         self.search_response = None
         self.share_response = None
         self.hold_reply = {}
-        self.ready_response = b"200\r\n"
         self.logout_response = b"200\r\n"
         self.close_after_search = False
+        self.close_after_share = False
         self.hello_responses = []
         self.unshare_response = b"200\r\n"
         self.close_after_unshare = False
@@ -46,7 +33,7 @@ class ControlFixture:
             def handle(self):
                 announcement = None
                 logged_in = False
-                shares = {}
+                shares = set()
                 try:
                     while True:
                         line = self.rfile.readline()
@@ -70,7 +57,7 @@ class ControlFixture:
                                     logged_in = True
                                     fixture.peers[announcement[0]] = (self, announcement, shares)
                                     response = b"200\r\n"
-                            elif (command == b"HELLO" and len(args) == 3 and args[2] == b"2"
+                            elif (command == b"HELLO" and len(args) == 2
                                   and announcement is None):
                                 response = fixture.hello_responses.pop(0) if fixture.hello_responses else b"200\r\n"
                                 if response == b"200\r\n":
@@ -81,43 +68,22 @@ class ControlFixture:
                                     fixture.peers.pop(announcement[0])
                                     logged_in = False
                                     shares.clear()
-                            elif command == b"SHARE" and len(args) == 4:
+                            elif command == b"SHARE" and len(args) == 2:
                                 if not logged_in:
                                     response = b"401\r\n"
                                 elif fixture.share_response is not None:
                                     response = fixture.share_response
-                                elif (args[0] == str(announcement[0]).encode() and args[2].isdigit()
-                                      and int(args[2]) < 2**64 and re.fullmatch(rb"[0-9a-f]{64}", args[3])):
-                                    revision = fixture.next_revision
-                                    fixture.next_revision += 1
-                                    shares[args[1]] = Share(revision, int(args[2]), args[3].decode())
-                                    response = f"200 {revision}\r\n".encode()
-                            elif command == b"READY" and len(args) == 2:
-                                share = shares.get(args[0])
-                                if not logged_in:
-                                    response = b"401\r\n"
-                                elif share is None or args[1] != str(share.revision).encode():
-                                    response = b"409\r\n"
-                                else:
-                                    response = fixture.ready_response
-                                    share.ready = response == b"200\r\n"
+                                elif args[0] == str(announcement[0]).encode():
+                                    shares.add(args[1])
+                                    response = b"200\r\n"
                             elif command == b"UNSHARE" and len(args) == 1:
                                 response = fixture.unshare_response if logged_in else b"401\r\n"
                                 if response == b"200\r\n" and not fixture.close_after_unshare:
-                                    shares.pop(args[0], None)
-                            elif command == b"REPORT" and len(args) == 4:
-                                owner, revision, name, reason = args
-                                if not logged_in:
-                                    response = b"401\r\n"
-                                elif (owner == str(announcement[0]).encode()
-                                      and reason in (b"SOURCE_MISSING", b"SOURCE_CHANGED")):
-                                    share = shares.get(name)
-                                    if share is not None and revision == str(share.revision).encode():
-                                        del shares[name]
-                                    response = b"200\r\n"
-                                elif reason in (b"NOT_FOUND", b"STALE", b"CONNECT", b"TIMEOUT",
-                                                b"TRANSFER", b"INTEGRITY", b"UNAVAILABLE"):
-                                    response = b"200\r\n"
+                                    shares.discard(args[0])
+                            elif command == b"REPORT" and len(args) == 2:
+                                response = b"200\r\n" if logged_in else b"401\r\n"
+                                if logged_in and args[0] == str(announcement[0]).encode():
+                                    shares.discard(args[1])
                             elif command == b"SEARCH" and len(args) == 1:
                                 if not logged_in:
                                     response = b"401\r\n"
@@ -127,9 +93,8 @@ class ControlFixture:
                                     name = args[0]
                                     rows = []
                                     for handler, peer, files in fixture.peers.values():
-                                        share = files.get(name)
-                                        if handler is not self and share and share.ready:
-                                            rows.append((*peer, share.revision, share.size, share.digest))
+                                        if handler is not self and name in files:
+                                            rows.append(peer)
                                     rows.sort()
                                     response = (f"200 {len(rows)}\r\n" +
                                                 "".join(" ".join(map(str, row)) + "\r\n"
@@ -138,6 +103,8 @@ class ControlFixture:
                             return
                         gate = fixture.hold_reply.get(command)
                         if gate is not None and not gate.wait(timeout=8):
+                            return
+                        if command == b"SHARE" and fixture.close_after_share:
                             return
                         self.wfile.write(response)
                         self.wfile.flush()

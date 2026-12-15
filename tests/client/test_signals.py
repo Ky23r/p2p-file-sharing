@@ -163,13 +163,13 @@ class ClientSignalTests(unittest.TestCase):
         peer = StalledPeer()
         self.addCleanup(peer.close)
         filename = "cancelled.bin"
-        self.server.search_response = b"200 1\r\n" + search_row(90, peer.port, 7, b"abcdefghij")
+        self.server.search_response = b"200 1\r\n" + search_row(90, peer.port)
         client.send("search " + filename)
         client.expect(b"Found 1\r\n")
         client.expect(b"p2p> ")
         client.send("download 1")
         self.assertTrue(peer.sent.wait(timeout=3), f"Peer never sent a partial body: {peer.error!r}")
-        self.assertEqual(peer.request, f"GET 90 7 {filename}\r\n".encode())
+        self.assertEqual(peer.request, f"GET 90 {filename}\r\n".encode())
 
         deadline = time.monotonic() + 3
         while True:

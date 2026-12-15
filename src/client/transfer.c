@@ -51,8 +51,7 @@ static enum download_result receive_line_failure(int status)
     return DOWNLOAD_TRANSFER_FAILED;
 }
 
-static enum download_result receive_payload(net_reader *reader, int output, size_t length,
-                                            EVP_MD_CTX *digest)
+static enum download_result receive_payload(net_reader *reader, int output, size_t length)
 {
     unsigned char buffer[FILE_CHUNK_MAX];
     size_t received = 0;
@@ -65,10 +64,6 @@ static enum download_result receive_payload(net_reader *reader, int output, size
             return DOWNLOAD_TRANSFER_FAILED;
         }
         received += (size_t)count;
-    }
-    if (EVP_DigestUpdate(digest, buffer, length) != 1) {
-        errno = EIO;
-        return DOWNLOAD_LOCAL_ERROR;
     }
     size_t written = 0;
     while (written < length) {
@@ -98,7 +93,6 @@ enum download_result download_file(const FileSearchResult *result, const char *n
         return DOWNLOAD_LOCAL_ERROR;
     enum download_result result_code = DOWNLOAD_LOCAL_ERROR;
     int peer = -1, output = -1;
-    EVP_MD_CTX *digest = NULL;
     char *header = NULL;
     size_t capacity = 0;
     char temporary[DOWNLOAD_TEMP_NAME_CAP] = "";
@@ -114,11 +108,6 @@ enum download_result download_file(const FileSearchResult *result, const char *n
         temporary[0] = '\0'; /* An O_EXCL failure never authorizes removing a file. */
         goto finish;
     }
-    digest = EVP_MD_CTX_new();
-    if (digest == NULL || EVP_DigestInit_ex(digest, EVP_sha256(), NULL) != 1) {
-        errno = EIO;
-        goto finish;
-    }
     peer = file_connect(result->ip, result->port, signals);
     if (peer < 0) {
         if (errno == ETIMEDOUT || errno == EAGAIN)
@@ -128,8 +117,8 @@ enum download_result download_file(const FileSearchResult *result, const char *n
         goto finish;
     }
     char request[FILE_PEER_LINE_MAX + 2];
-    int length = snprintf(request, sizeof(request), CMD_GET " %" PRIu32 " %" PRIu64 " %s" CRLF,
-                          result->client_id, result->version.revision, token);
+    int length = snprintf(request, sizeof(request), CMD_GET " %" PRIu32 " %s" CRLF,
+                          result->client_id, token);
     if (length < 0 || (size_t)length >= sizeof(request)) {
         errno = EOVERFLOW;
         goto finish;
@@ -154,12 +143,11 @@ enum download_result download_file(const FileSearchResult *result, const char *n
         case STATUS_BAD_REQUEST: errno = EINVAL; break;
         case STATUS_NOT_FOUND: result_code = DOWNLOAD_NOT_FOUND; errno = ENOENT; break;
         case STATUS_CONFLICT: result_code = DOWNLOAD_STALE; errno = ESTALE; break;
-        case STATUS_UNAVAILABLE: result_code = DOWNLOAD_UNAVAILABLE; errno = EAGAIN; break;
+        case STATUS_UNAVAILABLE: errno = EAGAIN; break;
         default: errno = EPROTO; break;
         }
         goto finish;
     }
-    uint64_t remaining = result->version.size;
     for (;;) {
         status = recv_line_bounded(&reader, &header, &capacity, &header_length, FILE_PEER_LINE_MAX);
         if (status != NET_LINE_OK) {
@@ -174,30 +162,18 @@ enum download_result download_file(const FileSearchResult *result, const char *n
             goto finish;
         }
         bool final = strcmp(tokens[0], FILE_END_TAG) == 0;
-        if (amount > remaining || (final && amount != remaining) ||
-            (!final && (strcmp(tokens[0], FILE_DATA_TAG) != 0 || amount == 0))) {
+        if (!final && (strcmp(tokens[0], FILE_DATA_TAG) != 0 || amount == 0)) {
             result_code = DOWNLOAD_TRANSFER_FAILED;
             errno = EPROTO;
             goto finish;
         }
-        result_code = receive_payload(&reader, output, (size_t)amount, digest);
+        result_code = receive_payload(&reader, output, (size_t)amount);
         if (result_code != DOWNLOAD_OK)
             goto finish;
-        remaining -= amount;
         if (final)
             break;
     }
     result_code = DOWNLOAD_LOCAL_ERROR;
-    char actual[SHA256_HEX_LENGTH + 1];
-    if (!file_digest_finish(digest, actual)) {
-        errno = EIO;
-        goto finish;
-    }
-    if (strcmp(actual, result->version.sha256) != 0) {
-        errno = EBADMSG;
-        result_code = DOWNLOAD_INTEGRITY;
-        goto finish;
-    }
     if (client_signals_number(signals) != 0)
         goto finish;
     if (fsync(output) != 0)
@@ -209,7 +185,6 @@ enum download_result download_file(const FileSearchResult *result, const char *n
     result_code = DOWNLOAD_OK;
 finish:;
     int error = errno;
-    EVP_MD_CTX_free(digest);
     free(header);
     if (result_code != DOWNLOAD_OK && client_signals_number(signals) != 0) {
         result_code = DOWNLOAD_CANCELLED;

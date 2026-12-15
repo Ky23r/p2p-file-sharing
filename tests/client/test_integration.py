@@ -1,6 +1,5 @@
 """Exercise the complete CLI/discovery/P2P flow against the production server."""
 
-import hashlib
 import os
 from pathlib import Path
 import socket
@@ -47,46 +46,12 @@ class ClientServerIntegrationTests(unittest.TestCase):
         self.owner.send("share " + name)
         self.owner.expect("Shared")
 
-    def publish_empty_file(self, connection, identity, token):
-        digest = hashlib.sha256(b"").hexdigest()
-        response = connection.command(f"SHARE {identity} {token} 0 {digest}")
-        self.assertRegex(response, rb"^200 [1-9][0-9]*$")
-        revision = int(response.split()[1])
-        self.assertLess(revision, 2**64)
-        self.assertEqual(connection.command(f"READY {token} {revision}"), b"200")
+    def publish_file(self, connection, identity, token):
+        self.assertEqual(connection.command(f"SHARE {identity} {token}"), b"200")
 
-    def owner_revision(self, name, contents):
-        # Query separately so the CLI viewer keeps its original selection.
-        with self.server.connect() as observer:
-            self.assertEqual(observer.command("HELLO 91 9091 2"), b"200")
-            self.assertEqual(observer.command(f"LOGIN alice {PASSWORD}"), b"200")
-            self.assertEqual(observer.command(f"SEARCH {name}"), b"200 1")
-            identity, ip, port, revision, size, digest = observer.line().decode().split()
-            self.assertEqual(observer.command("LOGOUT"), b"200")
-        self.assertEqual((identity, ip, port), ("20", "127.0.0.1", str(self.owner.peer_port)))
-        self.assertEqual((size, digest), (str(len(contents)), hashlib.sha256(contents).hexdigest()))
-        self.assertRegex(revision, r"^[1-9][0-9]*$")
-        self.assertLess(int(revision), 2**64)
-        return revision
-
-    def assert_report(self, identity, reason, count=1):
-        def logged():
-            # HELLO identifies the sender. REPORT names the affected owner.
-            lines = self.server.accounts.with_suffix(".db.log").read_text().splitlines()
-            senders = {}
-            matches = 0
-            for line in lines:
-                fields = dict(item.split("=", 1) for item in line.split() if "=" in item)
-                if fields.get("result") != "200":
-                    continue
-                if fields.get("command") == "HELLO":
-                    senders[fields["fd"]] = fields["client_id"]
-                elif (fields.get("command") == "REPORT" and fields.get("reason") == reason
-                      and senders.get(fields["fd"]) == str(identity)):
-                    matches += 1
-            return matches >= count
-
-        eventually(logged)
+    def assert_report(self, sender, owner, token):
+        expected = f"command=REPORT result=200 client_id={sender} owner={owner} filename={token}\n"
+        eventually(lambda: expected in self.server.accounts.with_suffix(".db.log").read_text())
 
     def assert_stale_download(self, name, current_rows):
         self.viewer.send("download 1")
@@ -94,7 +59,7 @@ class ClientServerIntegrationTests(unittest.TestCase):
         self.assertIn(f"Download {name}: stale search result", self.viewer.errors())
         self.assertFalse((self.viewer.directory / name).exists())
         self.assertEqual(list(self.viewer.directory.glob(".p2p-download-*")), [])
-        self.assert_report(10, "STALE")
+        self.assert_report(10, 20, name)
 
     def download_current(self, name, contents):
         self.viewer.send("download 1")
@@ -192,9 +157,9 @@ class ClientServerIntegrationTests(unittest.TestCase):
     def test_idle_connections_survive_while_partial_request_times_out(self):
         self.share("idle.bin", b"data")
         with self.server.connect() as stalled:
-            self.assertEqual(stalled.command("HELLO 90 9090 2"), b"200")
+            self.assertEqual(stalled.command("HELLO 90 9090"), b"200")
             self.assertEqual(stalled.command(f"LOGIN alice {PASSWORD}"), b"200")
-            self.publish_empty_file(stalled, 90, "stalled.bin")
+            self.publish_file(stalled, 90, "stalled.bin")
             self.assertEqual(self.search(self.viewer, "stalled.bin"),
                              [self.expected_row("stalled.bin", identity=90, port=9090)])
             stalled.socket.settimeout(40)
@@ -216,9 +181,9 @@ class ClientServerIntegrationTests(unittest.TestCase):
         self.addCleanup(unavailable.close)
         unavailable.bind(("127.0.0.1", 0))
         port = unavailable.getsockname()[1]  # Reserved without listening: connections are refused.
-        self.assertEqual(peer.command(f"HELLO {identity} {port} 2"), b"200")
+        self.assertEqual(peer.command(f"HELLO {identity} {port}"), b"200")
         self.assertEqual(peer.command(f"LOGIN alice {PASSWORD}"), b"200")
-        self.publish_empty_file(peer, identity, filename)
+        self.publish_file(peer, identity, filename)
         return peer, port
 
     def test_refused_download_keeps_advertisement(self):
@@ -230,14 +195,14 @@ class ClientServerIntegrationTests(unittest.TestCase):
         self.assertEqual(self.search(self.viewer, name),
                          [self.expected_row(name, identity=90, port=port)])
         self.assertIn("could not connect", self.viewer.errors())
-        self.assert_report(10, "CONNECT")
+        self.assert_report(10, 90, token)
         self.assertFalse((self.viewer.directory / name).exists())
         self.assertEqual(list(self.viewer.directory.glob(".p2p-download-*")), [])
 
     def test_missing_source_withdraws_only_owner_and_keeps_backup(self):
         backup = self.client("backup", 30)
         backup.login()
-        for count, name in enumerate(("missing.bin", "symlink.bin"), start=1):
+        for name in ("missing.bin", "symlink.bin"):
             with self.subTest(name=name):
                 self.share(name, b"data")
                 (backup.directory / name).write_bytes(b"backup")
@@ -257,8 +222,8 @@ class ClientServerIntegrationTests(unittest.TestCase):
                 self.assertIn(f"Download {name}: file unavailable", self.viewer.errors())
                 self.assertFalse((self.viewer.directory / name).exists())
                 self.assertEqual(list(self.viewer.directory.glob(".p2p-download-*")), [])
-                self.assert_report(10, "NOT_FOUND", count)
-                self.assert_report(20, "SOURCE_MISSING", count)
+                self.assert_report(10, 20, name)
+                self.assert_report(20, 20, name)
                 self.owner.send("shares")
                 self.owner.expect(f"{name} (pending)")
                 self.download_current(name, b"backup")
@@ -273,14 +238,13 @@ class ClientServerIntegrationTests(unittest.TestCase):
     def test_missing_source_withdraws_even_without_downloader_control_session(self):
         name = "missing.bin"
         self.share(name, b"data")
-        revision = self.owner_revision(name, b"data")
         (self.owner.directory / name).unlink()
         with socket.create_connection(("127.0.0.1", self.owner.peer_port), timeout=4) as peer:
-            peer.sendall(f"GET 20 {revision} {name}\r\n".encode())
+            peer.sendall(f"GET 20 {name}\r\n".encode())
             with peer.makefile("rb") as reply:
                 self.assertEqual(reply.read(), b"404\r\n")
         eventually(lambda: self.search(self.viewer, name) == [])
-        self.assert_report(20, "SOURCE_MISSING")
+        self.assert_report(20, 20, name)
         self.owner.send("shares")
         self.owner.expect(f"{name} (pending)")
 
@@ -307,34 +271,56 @@ class ClientServerIntegrationTests(unittest.TestCase):
         self.assert_stale_download(name, [self.expected_row(name, identity=30, port=port)])
         self.download_current(name, b"other")
 
-    def test_cached_result_rejects_same_owner_republishing_identical_file(self):
-        name, contents = "reissued.bin", b"identical"
-        self.share(name, contents)
-        previous = self.owner_revision(name, contents)
+    def test_same_owner_and_name_select_current_contents_after_reshare(self):
+        name = "reissued.bin"
+        self.share(name, b"first")
         self.assertEqual(self.search(self.viewer, name), [self.expected_row(name)])
-        self.owner.send("share " + name)
-        self.owner.expect("Shared")
-        self.assertNotEqual(self.owner_revision(name, contents), previous)
-        self.assert_stale_download(name, [self.expected_row(name)])
-        self.download_current(name, contents)
+        self.share(name, b"second")
+        self.download_current(name, b"second")
 
-    def test_source_changed_before_get_requires_republication(self):
+    def test_metadata_only_change_does_not_withdraw_source(self):
         name = "changed.bin"
         self.share(name, b"before")
         self.assertEqual(self.search(self.viewer, name), [self.expected_row(name)])
         source = self.owner.directory / name
         previous = source.stat()
-        source.write_bytes(b"after!")
-        # Keep size constant and distinguish versions even on coarse file systems.
         os.utime(source, ns=(previous.st_atime_ns, previous.st_mtime_ns + 2_000_000_000))
-        self.assert_stale_download(name, [])
-        self.assert_report(20, "SOURCE_CHANGED")
-        self.owner.send("shares")
-        self.owner.expect(f"{name} (pending)")
+        self.download_current(name, b"before")
+        self.assertEqual(self.search(self.viewer, name), [self.expected_row(name)])
+        self.assertNotIn("command=REPORT", self.server.accounts.with_suffix(".db.log").read_text())
+
+    def test_late_upload_failure_cannot_withdraw_a_replacement(self):
+        name = "replaced.bin"
+        source = self.owner.directory / name
+        with source.open("wb") as output:
+            output.truncate(16 * 1024 * 1024)
         self.owner.send("share " + name)
         self.owner.expect("Shared")
         self.assertEqual(self.search(self.viewer, name), [self.expected_row(name)])
-        self.download_current(name, b"after!")
+        with socket.socket() as peer, peer.makefile("rb") as stream:
+            peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            peer.settimeout(5)
+            peer.connect(("127.0.0.1", self.owner.peer_port))
+            peer.sendall(f"GET 20 {name}\r\n".encode())
+            self.assertEqual(stream.readline(), b"200\r\n")
+            # The original fd is still in use. Finish a new SHARE before the
+            # stalled worker notices that its source changed.
+            stamp = source.stat()
+            os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 2_000_000_000))
+            replacement = self.owner.directory / "replacement"
+            replacement.write_bytes(b"new contents")
+            replacement.replace(source)
+            self.owner.send("share " + name)
+            self.owner.expect("Shared")
+            while line := stream.readline():
+                tag, length = line.split()
+                self.assertEqual(tag, b"<data>")
+                self.assertEqual(len(stream.read(int(length))), int(length))
+        self.owner.send("shares")
+        self.owner.expect(name + " (shared)")
+        self.download_current(name, b"new contents")
+        self.assertEqual(self.search(self.viewer, name), [self.expected_row(name)])
+        self.assertNotIn("command=REPORT", self.server.accounts.with_suffix(".db.log").read_text())
 
     def test_search_accepts_maximum_client_id(self):
         maximum = 4294967295

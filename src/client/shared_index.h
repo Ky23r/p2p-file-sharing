@@ -7,9 +7,8 @@ typedef struct {
     char name[FILE_NAME_CAP];
     char path[FILE_PATH_CAP];
     bool announced;
-    file_version version;
-    struct stat stamp;
-    enum report_reason invalidation;
+    uint64_t generation; /* Local only. An older upload cannot revoke a new share. */
+    bool report_pending;
 } SharedFile;
 
 typedef struct SharedIndex SharedIndex;
@@ -39,11 +38,11 @@ int shared_index_remove(SharedIndex *index, const char *name);
 bool shared_index_get(SharedIndex *index, size_t position, SharedFile *entry);
 /* Going offline revokes all announcements. Going online alone activates none. */
 void shared_index_set_online(SharedIndex *index, bool online);
-/* Activate the assigned revision before READY. Revoke only that revision,
- * optionally queuing one source report for the control monitor. */
-void shared_index_publish(SharedIndex *index, const SharedFile *entry);
-void shared_index_invalidate(SharedIndex *index, const char *name, uint64_t revision,
-                             enum report_reason reason);
+/* Only the CLI publishes. A GET for this name waits for the SHARE reply.
+ * Failure preserves an earlier announcement when the session is still live. */
+void shared_index_begin_share(SharedIndex *index, const char *name);
+void shared_index_finish_share(SharedIndex *index, const char *name, bool accepted);
+void shared_index_invalidate(SharedIndex *index, const char *name, uint64_t generation);
 int shared_index_change_fd(SharedIndex *index);
 bool shared_index_next_failure(SharedIndex *index, SharedFile *entry);
 /* Open a regular source without following its final symlink. Returns a
@@ -52,8 +51,9 @@ bool shared_index_next_failure(SharedIndex *index, SharedFile *entry);
 int shared_file_open(const char *path);
 /* Require online/announced state. Authorization and opening are atomic with
  * logout/unshare; fd remains usable afterward. Returns caller-owned fd or
- * -1/errno (ENODATA for an inactive share, ESTALE for a different revision).
+ * -1/errno (ENODATA for an inactive share). Copy the generation before open
+ * so that a missing source can be reported against the same local share.
  */
-int shared_index_open(SharedIndex *index, const char *name, uint64_t revision, SharedFile *entry);
+int shared_index_open(SharedIndex *index, const char *name, uint64_t *generation);
 
 #endif

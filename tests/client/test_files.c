@@ -46,15 +46,12 @@ int main(void)
     assert(shared_index_add(index, source, &entry) == 0); /* Idempotent local add. */
     assert(shared_index_get(index, 0, &entry));
     assert(!entry.announced);
-    assert(shared_index_open(index, name, 1, &entry) < 0);
+    uint64_t generation;
+    assert(shared_index_open(index, name, &generation) < 0);
     shared_index_set_online(index, true);
-    fd = shared_file_open(source);
-    assert(fd >= 0 && file_inspect(fd, &entry.version, &entry.stamp, NULL) == 0);
-    close(fd);
-    entry.version.revision = 1;
-    shared_index_publish(index, &entry);
-    assert(shared_index_open(index, name, 2, &entry) < 0 && errno == ESTALE);
-    fd = shared_index_open(index, name, 1, &entry);
+    shared_index_begin_share(index, name);
+    shared_index_finish_share(index, name, true);
+    fd = shared_index_open(index, name, &generation);
     assert(fd >= 0);
     close(fd);
     int listener = open_peer_listener(0);
@@ -66,7 +63,7 @@ int main(void)
     assert(server != NULL);
     int peer = file_connect("127.0.0.1", ntohs(address.sin_port), NULL);
     assert(peer >= 0);
-    const char request[] = "GET 7 1 bao%20cao%20%2B%25.bin\r\n";
+    const char request[] = "GET 7 bao%20cao%20%2B%25.bin\r\n";
     assert(send_all(peer, request, strlen(request)) == (ssize_t)strlen(request));
     net_reader reader;
     net_reader_init(&reader, peer);
@@ -92,11 +89,11 @@ int main(void)
     snprintf(destination, sizeof(destination), "%s/%s", downloads, name);
     assert(mkdir(downloads, 0700) == 0);
     FileSearchResult result = {.client_id = 7, .ip = "127.0.0.1",
-                               .port = ntohs(address.sin_port), .version = entry.version};
-    result.version.sha256[0] = result.version.sha256[0] == 'a' ? 'b' : 'a';
-    assert(download_file(&result, name, downloads, NULL) == DOWNLOAD_INTEGRITY);
+                               .port = ntohs(address.sin_port)};
+    result.client_id = 8;
+    assert(download_file(&result, name, downloads, NULL) == DOWNLOAD_STALE);
     assert(access(destination, F_OK) < 0 && errno == ENOENT);
-    result.version = entry.version;
+    result.client_id = 7;
     assert(download_file(&result, name, downloads, NULL) == DOWNLOAD_OK);
     struct stat downloaded;
     assert(stat(destination, &downloaded) == 0 && (downloaded.st_mode & 0777) == 0600);
@@ -108,15 +105,10 @@ int main(void)
     fd = open(source, O_WRONLY | O_TRUNC);
     assert(fd >= 0 && write(fd, "new", 3) == 3);
     close(fd);
-    assert(download_file(&result, name, downloads, NULL) == DOWNLOAD_STALE);
-    assert(access(destination, F_OK) < 0 && errno == ENOENT);
-    fd = shared_file_open(source);
-    assert(fd >= 0 && file_inspect(fd, &entry.version, &entry.stamp, NULL) == 0);
-    close(fd);
-    entry.version.revision = 2;
-    shared_index_publish(index, &entry);
-    shared_index_invalidate(index, name, 1, REPORT_SOURCE_MISSING);
-    result.version = entry.version;
+    shared_index_begin_share(index, name);
+    shared_index_finish_share(index, name, true);
+    shared_index_invalidate(index, name, generation); /* Old worker finally returned. */
+    assert(!shared_index_next_failure(index, &entry));
     assert(download_file(&result, name, downloads, NULL) == DOWNLOAD_OK);
     fd = open(destination, O_RDONLY);
     assert(fd >= 0 && read(fd, body, sizeof(body)) == 3 && memcmp(body, "new", 3) == 0);
@@ -129,7 +121,7 @@ int main(void)
     close(peer);
     close(listener);
     shared_index_set_online(index, false);
-    assert(shared_index_open(index, name, 2, &entry) < 0);
+    assert(shared_index_open(index, name, &generation) < 0);
     shared_index_destroy(index);
 
     index = shared_index_load(catalog);

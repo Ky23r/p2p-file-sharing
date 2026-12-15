@@ -91,7 +91,7 @@ static int session_response(enum session_result result)
     case SESSION_OK: return STATUS_OK;
     case SESSION_BAD_REQUEST: return STATUS_BAD_REQUEST;
     case SESSION_UNAUTHORIZED: return STATUS_UNAUTHORIZED;
-    case SESSION_CONFLICT: return STATUS_CONFLICT;
+    case SESSION_ID_IN_USE: return STATUS_CONFLICT;
     case SESSION_ERROR: return STATUS_INTERNAL_ERROR;
     }
     return STATUS_INTERNAL_ERROR;
@@ -99,9 +99,9 @@ static int session_response(enum session_result result)
 
 static int dispatch(server_state *server, session *client, const char *command,
                     char *line, size_t length, file_match **matches, size_t *match_count,
-                    uint64_t *revision, const char **username, char *detail, size_t detail_capacity)
+                    const char **username, char *detail, size_t detail_capacity)
 {
-    char *args[5];
+    char *args[3];
     size_t count = protocol_tokens(line, length, args, sizeof(args) / sizeof(args[0]));
     if (count == 0)
         return STATUS_BAD_REQUEST;
@@ -126,8 +126,7 @@ static int dispatch(server_state *server, session *client, const char *command,
     }
     if (strcmp(command, CMD_HELLO) == 0) {
         uint32_t id, port;
-        if (count != 4 || strcmp(args[3], PROTOCOL_VERSION) != 0 ||
-            !decimal(args[1], UINT32_MAX, &id) ||
+        if (count != 3 || !decimal(args[1], UINT32_MAX, &id) ||
             !decimal(args[2], UINT16_MAX, &port) || port == 0)
             return STATUS_BAD_REQUEST;
         enum session_result result = session_hello(&server->sessions, client, id, (uint16_t)port);
@@ -143,48 +142,28 @@ static int dispatch(server_state *server, session *client, const char *command,
     char decoded[PROTOCOL_FILENAME_MAX + 1];
     if (strcmp(command, CMD_SHARE) == 0) {
         uint32_t id;
-        file_version version = {0};
-        if (count != 5 || !decimal(args[1], UINT32_MAX, &id) ||
-            !protocol_decode_filename(args[2], decoded, sizeof(decoded)) ||
-            !protocol_parse_uint64(args[3], UINT64_MAX, &version.size) ||
-            !protocol_valid_sha256(args[4]))
+        if (count != 3 || !decimal(args[1], UINT32_MAX, &id) ||
+            !protocol_decode_filename(args[2], decoded, sizeof(decoded)))
             return STATUS_BAD_REQUEST;
-        strcpy(version.sha256, args[4]);
-        enum session_result result = session_share(&server->sessions, client, id, args[2], &version);
-        *revision = version.revision;
+        enum session_result result = session_share(&server->sessions, client, id, args[2]);
         if (result == SESSION_OK)
-            snprintf(detail, detail_capacity, "client_id=%" PRIu32 " filename=%s rev=%" PRIu64,
-                     id, args[2], version.revision);
+            snprintf(detail, detail_capacity, "client_id=%" PRIu32 " filename=%s", id, args[2]);
         return session_response(result);
-    }
-    if (strcmp(command, CMD_READY) == 0) {
-        uint64_t rev;
-        if (count != 3 || !protocol_decode_filename(args[1], decoded, sizeof(decoded)) ||
-            !protocol_parse_uint64(args[2], UINT64_MAX, &rev) || rev == 0)
-            return STATUS_BAD_REQUEST;
-        return session_response(session_ready(&server->sessions, client, args[1], rev));
     }
     if (strcmp(command, CMD_REPORT) == 0) {
         uint32_t owner;
-        uint64_t rev;
-        enum report_reason reason;
-        if (count != 5 || !decimal(args[1], UINT32_MAX, &owner) ||
-            !protocol_parse_uint64(args[2], UINT64_MAX, &rev) || rev == 0 ||
-            !protocol_decode_filename(args[3], decoded, sizeof(decoded)) ||
-            (reason = protocol_parse_reason(args[4])) == REPORT_NONE)
+        if (count != 3 || !decimal(args[1], UINT32_MAX, &owner) ||
+            !protocol_decode_filename(args[2], decoded, sizeof(decoded)))
             return STATUS_BAD_REQUEST;
-        static const char *const effects[] = {
-            [REPORT_IGNORED] = "ignored", [REPORT_RECORDED] = "recorded",
-            [REPORT_UNCHANGED] = "unchanged", [REPORT_WITHDRAWN] = "withdrawn"
-        };
-        enum report_effect effect;
-        enum session_result result = session_report(&server->sessions, client, owner, args[3], rev,
-                                                    reason, &effect);
-        if (result == SESSION_OK)
-            snprintf(detail, detail_capacity, "client_id=%" PRIu32 " reason=%s owner=%" PRIu32
-                     " rev=%" PRIu64 " effect=%s filename=%s", client->client_id, args[4], owner, rev,
-                     effects[effect], args[3]);
-        return session_response(result);
+        if (!session_authenticated(&server->sessions, client))
+            return STATUS_UNAUTHORIZED;
+        /* A downloader observes a failed transfer. Only the source knows
+         * that it can no longer serve this name on its own connection. */
+        snprintf(detail, detail_capacity, "client_id=%" PRIu32 " owner=%" PRIu32 " filename=%s",
+                 client->client_id, owner, args[2]);
+        if (client->client_id == owner)
+            return session_response(session_unshare(&server->sessions, client, args[2]));
+        return STATUS_OK;
     }
     if (strcmp(command, CMD_UNSHARE) == 0 || strcmp(command, CMD_SEARCH) == 0) {
         if (count != 2 || !protocol_decode_filename(args[1], decoded, sizeof(decoded)))
@@ -238,11 +217,10 @@ static void *client_worker(void *argument)
         int status = STATUS_BAD_REQUEST;
         file_match *matches = NULL;
         size_t match_count = 0;
-        uint64_t revision = 0;
-        char detail[PROTOCOL_FILENAME_TOKEN_MAX + 160] = "";
+        char detail[PROTOCOL_FILENAME_TOKEN_MAX + 64] = "";
         if (command != NULL && strcmp(command, CMD_GET) != 0) {
             status = dispatch(args.server, args.client, command, line, length, &matches, &match_count,
-                              &revision, &username, detail, sizeof(detail));
+                              &username, detail, sizeof(detail));
         }
         service_log_write(&args.server->log, "REQUEST fd=%d ip=%s command=%s result=%d%s%s%s%s",
                           fd, args.client->ip, command != NULL ? command : "UNKNOWN", status,
@@ -252,17 +230,14 @@ static void *client_worker(void *argument)
         OPENSSL_cleanse(line, capacity);
         OPENSSL_cleanse(reader.buffer, reader.next);
         bool sent;
-        if (status == STATUS_OK && (revision != 0 || strcmp(command, CMD_SEARCH) == 0)) {
-            char record[160]; /* ID, IPv4, port, revision, size, SHA-256, spaces, CRLF, NUL. */
-            int n = snprintf(record, sizeof(record), "%d %" PRIu64 CRLF,
-                             status, revision != 0 ? revision : (uint64_t)match_count);
-            sent = n > 0 && (size_t)n < sizeof(record) && send_all(fd, record, (size_t)n) >= 0;
+        if (status == STATUS_OK && strcmp(command, CMD_SEARCH) == 0) {
+            char record[64];
+            int length = snprintf(record, sizeof(record), "%d %zu" CRLF, status, match_count);
+            sent = send_all(fd, record, (size_t)length) >= 0;
             for (size_t i = 0; sent && i < match_count; ++i) {
-                const file_match *match = &matches[i];
-                n = snprintf(record, sizeof(record), "%" PRIu32 " %s %u %" PRIu64 " %" PRIu64 " %s" CRLF,
-                             match->client_id, match->ip, (unsigned)match->port,
-                             match->version.revision, match->version.size, match->version.sha256);
-                sent = n > 0 && (size_t)n < sizeof(record) && send_all(fd, record, (size_t)n) >= 0;
+                length = snprintf(record, sizeof(record), "%" PRIu32 " %s %u" CRLF,
+                                  matches[i].client_id, matches[i].ip, (unsigned)matches[i].port);
+                sent = send_all(fd, record, (size_t)length) >= 0;
             }
         } else {
             sent = send_status(fd, status) == 0;

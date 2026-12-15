@@ -9,88 +9,19 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-static void encode_bytes(const unsigned char *bytes, size_t length, char *encoded)
+bool file_hex_encode(const char *text, char *encoded, size_t capacity)
 {
     static const char digits[] = "0123456789abcdef";
+    size_t length = strlen(text);
+    if (capacity == 0 || length > (capacity - 1) / 2)
+        return false;
     for (size_t i = 0; i < length; ++i) {
-        unsigned char byte = bytes[i];
+        unsigned char byte = (unsigned char)text[i];
         encoded[2 * i] = digits[byte >> 4];
         encoded[2 * i + 1] = digits[byte & 15];
     }
     encoded[2 * length] = '\0';
-}
-
-bool file_hex_encode(const char *text, char *encoded, size_t capacity)
-{
-    size_t length = strlen(text);
-    if (capacity == 0 || length > (capacity - 1) / 2)
-        return false;
-    encode_bytes((const unsigned char *)text, length, encoded);
     return true;
-}
-
-bool file_digest_finish(EVP_MD_CTX *digest, char out[SHA256_HEX_LENGTH + 1])
-{
-    unsigned char bytes[EVP_MAX_MD_SIZE];
-    unsigned int size;
-    if (EVP_DigestFinal_ex(digest, bytes, &size) != 1 || size != SHA256_HEX_LENGTH / 2)
-        return false;
-    encode_bytes(bytes, size, out);
-    return true;
-}
-
-bool file_same_stamp(const struct stat *a, const struct stat *b)
-{
-    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_size == b->st_size &&
-           a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
-           a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
-}
-
-int file_inspect(int fd, file_version *version, struct stat *stamp, ClientSignals *signals)
-{
-    if (fstat(fd, stamp) != 0)
-        return -1;
-    EVP_MD_CTX *digest = EVP_MD_CTX_new();
-    int error = EIO;
-    if (digest == NULL || EVP_DigestInit_ex(digest, EVP_sha256(), NULL) != 1)
-        goto done;
-    unsigned char buffer[FILE_CHUNK_MAX];
-    uint64_t total = 0;
-    while (client_signals_number(signals) == 0) {
-        ssize_t count = read(fd, buffer, sizeof(buffer));
-        if (count < 0) {
-            if (errno == EINTR)
-                continue;
-            error = errno;
-            goto done;
-        }
-        if (count == 0) {
-            struct stat after;
-            if (fstat(fd, &after) != 0)
-                error = errno;
-            else if (!file_same_stamp(stamp, &after) || total != (uint64_t)stamp->st_size)
-                error = ESTALE;
-            else if (file_digest_finish(digest, version->sha256)) {
-                version->size = total;
-                error = 0;
-            }
-            goto done;
-        }
-        total += (uint64_t)count;
-        if (total > (uint64_t)stamp->st_size) {
-            error = ESTALE;
-            goto done;
-        }
-        if (EVP_DigestUpdate(digest, buffer, (size_t)count) != 1)
-            goto done;
-    }
-    error = ECANCELED;
-done:
-    EVP_MD_CTX_free(digest);
-    if (error == 0)
-        return 0;
-    errno = error;
-    return -1;
 }
 
 static int hex_digit(unsigned char byte)

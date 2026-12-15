@@ -3,33 +3,6 @@
 #include <limits.h>
 #include <string.h>
 
-static const char *const reasons[] = {
-    [REPORT_NOT_FOUND] = "NOT_FOUND", [REPORT_STALE] = "STALE",
-    [REPORT_CONNECT] = "CONNECT", [REPORT_TIMEOUT] = "TIMEOUT",
-    [REPORT_TRANSFER] = "TRANSFER", [REPORT_INTEGRITY] = "INTEGRITY",
-    [REPORT_UNAVAILABLE] = "UNAVAILABLE",
-    [REPORT_SOURCE_MISSING] = "SOURCE_MISSING", [REPORT_SOURCE_CHANGED] = "SOURCE_CHANGED"
-};
-
-const char *protocol_reason_name(enum report_reason reason)
-{
-    return (unsigned)reason < sizeof(reasons) / sizeof(reasons[0]) ? reasons[reason] : NULL;
-}
-
-enum report_reason protocol_parse_reason(const char *text)
-{
-    for (size_t i = 1; i < sizeof(reasons) / sizeof(reasons[0]); ++i)
-        if (strcmp(text, reasons[i]) == 0)
-            return (enum report_reason)i;
-    return REPORT_NONE;
-}
-
-bool protocol_valid_sha256(const char *text)
-{
-    return strlen(text) == SHA256_HEX_LENGTH &&
-           strspn(text, "0123456789abcdef") == SHA256_HEX_LENGTH;
-}
-
 static bool printable_ascii(const char *text, size_t length)
 {
     for (size_t i = 0; i < length; ++i) {
@@ -44,7 +17,7 @@ const char *protocol_command(const char *line, size_t length)
 {
     static const char *const commands[] = {
         CMD_REGISTER, CMD_LOGIN, CMD_HELLO, CMD_LOGOUT, CMD_SHARE,
-        CMD_READY, CMD_UNSHARE, CMD_SEARCH, CMD_REPORT, CMD_GET
+        CMD_REPORT, CMD_UNSHARE, CMD_SEARCH, CMD_GET
     };
     if (!printable_ascii(line, length))
         return NULL;

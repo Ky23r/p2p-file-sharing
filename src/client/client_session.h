@@ -37,8 +37,8 @@ enum request_result client_account(ClientSession *client, char *request, size_t 
  */
 enum request_result client_logout(ClientSession *client);
 
-/* Persist local intent first. A successful SHARE assigns the revision for
- * local GET, then READY makes it discoverable. path may contain spaces.
+/* Persist local intent first. Offline or rejected announcements remain pending;
+ * only an acknowledged SHARE enables serving. path may contain spaces.
  */
 enum request_result client_share(ClientSession *client, const char *path);
 /* Save the local removal, then withdraw its advertisement if online. A failed

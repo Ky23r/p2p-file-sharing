@@ -10,7 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define UPLOAD_WORKERS 4U
@@ -55,24 +57,35 @@ int open_peer_listener(uint16_t port)
     return -1;
 }
 
-static void send_file(int peer, int source, SharedIndex *index, const SharedFile *entry)
+/* Two writes can have identical timestamps. Watch the already opened inode
+ * for the duration of this GET, even if the path is replaced meanwhile. */
+static int watch_source(int source)
 {
-    struct stat current;
-    if (fstat(source, &current) != 0) {
-        (void)send_status(peer, STATUS_UNAVAILABLE);
-        return;
+    int events = inotify_init1(IN_CLOEXEC);
+    if (events < 0)
+        return -1;
+    char path[48];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", source);
+    if (inotify_add_watch(events, path, IN_MODIFY | IN_ATTRIB | IN_MOVE_SELF | IN_DELETE_SELF) < 0) {
+        close(events);
+        return -1;
     }
-    if (!file_same_stamp(&entry->stamp, &current)) {
-        shared_index_invalidate(index, entry->name, entry->version.revision, REPORT_SOURCE_CHANGED);
-        (void)send_status(peer, STATUS_CONFLICT);
+    return events;
+}
+
+static void send_file(int peer, int source, int events, SharedIndex *index,
+                      const char *name, uint64_t generation)
+{
+    struct stat initial;
+    if (fstat(source, &initial) != 0 || initial.st_size < 0) {
+        (void)send_status(peer, STATUS_UNAVAILABLE);
         return;
     }
     if (send_status(peer, STATUS_OK) < 0)
         return;
 
-    /* The published size bounds reads even if the source grows. Once 200 is
-     * sent an error must terminate the stream without a successful <end>. */
-    uint64_t remaining = entry->version.size;
+    /* Serve the file opened by GET. Withhold <end> if it changes during the read. */
+    uint64_t remaining = (uint64_t)initial.st_size;
     unsigned char chunk[FILE_CHUNK_MAX];
     do {
         size_t wanted = remaining < sizeof(chunk) ? (size_t)remaining : sizeof(chunk);
@@ -80,14 +93,29 @@ static void send_file(int peer, int source, SharedIndex *index, const SharedFile
         do {
             bytes = read(source, chunk, wanted);
         } while (bytes < 0 && errno == EINTR);
-        if (bytes < 0)
+        if (bytes < 0) {
+            shared_index_invalidate(index, name, generation);
             return;
+        }
         remaining -= (uint64_t)bytes;
         if (bytes == 0 || remaining == 0) {
+            struct stat current;
             if (fstat(source, &current) != 0)
                 return;
-            if (remaining != 0 || !file_same_stamp(&entry->stamp, &current)) {
-                shared_index_invalidate(index, entry->name, entry->version.revision, REPORT_SOURCE_CHANGED);
+            /* Any queued event invalidates this read. Close the watch after GET. */
+            struct pollfd changed = {events, POLLIN, 0};
+            int ready;
+            do {
+                ready = poll(&changed, 1, 0);
+            } while (ready < 0 && errno == EINTR);
+            if (ready < 0)
+                return;
+            if (remaining != 0 || ready != 0 || initial.st_size != current.st_size ||
+                initial.st_mtim.tv_sec != current.st_mtim.tv_sec ||
+                initial.st_mtim.tv_nsec != current.st_mtim.tv_nsec ||
+                initial.st_ctim.tv_sec != current.st_ctim.tv_sec ||
+                initial.st_ctim.tv_nsec != current.st_ctim.tv_nsec) {
+                shared_index_invalidate(index, name, generation);
                 return;
             }
         }
@@ -103,8 +131,6 @@ static void send_file(int peer, int source, SharedIndex *index, const SharedFile
 static int source_error_status(int error)
 {
     switch (error) {
-    case ESTALE:
-        return STATUS_CONFLICT;
     case ENODATA: /* No active share. */
     case ENOENT:
     case ENOTDIR:
@@ -125,14 +151,13 @@ static void serve_file(int fd, PeerServer *server)
     char *line = NULL;
     size_t capacity = 0, length;
     int received = recv_line_bounded(&reader, &line, &capacity, &length, FILE_PEER_LINE_MAX);
-    char *tokens[4], name[FILE_NAME_CAP];
-    uint64_t owner, revision;
+    char *tokens[3], name[FILE_NAME_CAP];
+    uint64_t owner;
     const char *command = received == NET_LINE_OK ? protocol_command(line, length) : NULL;
     bool valid = command != NULL && strcmp(command, CMD_GET) == 0 &&
-                 protocol_tokens(line, length, tokens, 4) == 4 &&
+                 protocol_tokens(line, length, tokens, 3) == 3 &&
                  protocol_parse_uint64(tokens[1], UINT32_MAX, &owner) &&
-                 protocol_parse_uint64(tokens[2], UINT64_MAX, &revision) && revision != 0 &&
-                 protocol_decode_filename(tokens[3], name, sizeof(name));
+                 protocol_decode_filename(tokens[2], name, sizeof(name));
     free(line);
     if (!valid) {
         if (received == NET_LINE_OK || received == NET_LINE_INVALID || received == NET_LINE_TOO_LONG)
@@ -143,16 +168,22 @@ static void serve_file(int fd, PeerServer *server)
         (void)send_status(fd, STATUS_CONFLICT);
         return;
     }
-    SharedFile entry;
-    int source = shared_index_open(server->index, name, revision, &entry);
+    uint64_t generation;
+    int source = shared_index_open(server->index, name, &generation);
     if (source < 0) {
         int status = source_error_status(errno);
         if (status == STATUS_NOT_FOUND && errno != ENODATA)
-            shared_index_invalidate(server->index, name, revision, REPORT_SOURCE_MISSING);
+            shared_index_invalidate(server->index, name, generation);
         (void)send_status(fd, status);
         return;
     }
-    send_file(fd, source, server->index, &entry);
+    int events = watch_source(source);
+    if (events < 0) {
+        (void)send_status(fd, STATUS_UNAVAILABLE);
+    } else {
+        send_file(fd, source, events, server->index, name, generation);
+        close(events);
+    }
     close(source);
 }
 

@@ -15,6 +15,9 @@
 struct SharedIndex {
     pthread_mutex_t mutex;
     pthread_mutex_t writer;
+    pthread_cond_t share_done;
+    char publishing[FILE_NAME_CAP];
+    uint64_t generation;
     int changes;
     struct stat catalog;
     char *path;
@@ -207,6 +210,14 @@ SharedIndex *shared_index_load(const char *path)
         errno = error;
         return NULL;
     }
+    error = pthread_cond_init(&index->share_done, NULL);
+    if (error != 0) {
+        pthread_mutex_destroy(&index->writer);
+        pthread_mutex_destroy(&index->mutex);
+        free(index);
+        errno = error;
+        return NULL;
+    }
     index->lock_fd = -1;
     index->changes = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (index->changes < 0)
@@ -245,6 +256,7 @@ void shared_index_destroy(SharedIndex *index)
         close(index->lock_fd);
     if (index->changes >= 0)
         close(index->changes);
+    pthread_cond_destroy(&index->share_done);
     pthread_mutex_destroy(&index->writer);
     pthread_mutex_destroy(&index->mutex);
     free(index->path);
@@ -342,41 +354,48 @@ void shared_index_set_online(SharedIndex *index, bool online)
     if (!online) {
         for (size_t i = 0; i < index->count; ++i) {
             index->entries[i].announced = false;
-            index->entries[i].invalidation = REPORT_NONE;
+            index->entries[i].report_pending = false;
         }
+        index->publishing[0] = '\0';
+        pthread_cond_broadcast(&index->share_done);
     }
     pthread_mutex_unlock(&index->mutex);
 }
 
-void shared_index_publish(SharedIndex *index, const SharedFile *entry)
+void shared_index_begin_share(SharedIndex *index, const char *name)
 {
     pthread_mutex_lock(&index->mutex);
-    size_t position = find_entry(index, entry->name);
-    if (index->online && position < index->count) {
-        SharedFile *file = &index->entries[position];
-        file->version = entry->version;
-        file->stamp = entry->stamp;
-        file->announced = true;
-        file->invalidation = REPORT_NONE;
-    }
+    strcpy(index->publishing, name);
     pthread_mutex_unlock(&index->mutex);
 }
 
-void shared_index_invalidate(SharedIndex *index, const char *name, uint64_t revision,
-                             enum report_reason reason)
+void shared_index_finish_share(SharedIndex *index, const char *name, bool accepted)
+{
+    pthread_mutex_lock(&index->mutex);
+    size_t position = find_entry(index, name);
+    if (accepted && index->online && position < index->count) {
+        SharedFile *file = &index->entries[position];
+        file->generation = ++index->generation;
+        file->announced = true;
+        file->report_pending = false;
+    }
+    index->publishing[0] = '\0';
+    pthread_cond_broadcast(&index->share_done);
+    pthread_mutex_unlock(&index->mutex);
+}
+
+void shared_index_invalidate(SharedIndex *index, const char *name, uint64_t generation)
 {
     pthread_mutex_lock(&index->mutex);
     size_t position = find_entry(index, name);
     if (position < index->count) {
         SharedFile *file = &index->entries[position];
-        if (file->announced && file->version.revision == revision) {
+        if (file->announced && file->generation == generation) {
             file->announced = false;
-            file->invalidation = reason;
-            if (reason != REPORT_NONE) {
-                /* Notifications coalesce. The pending reasons live in the index. */
-                while (eventfd_write(index->changes, 1) < 0 && errno == EINTR)
-                    continue;
-            }
+            file->report_pending = true;
+            /* Notifications coalesce. The monitor drains pending names. */
+            while (eventfd_write(index->changes, 1) < 0 && errno == EINTR)
+                continue;
         }
     }
     pthread_mutex_unlock(&index->mutex);
@@ -392,9 +411,9 @@ bool shared_index_next_failure(SharedIndex *index, SharedFile *entry)
     pthread_mutex_lock(&index->mutex);
     bool found = false;
     for (size_t i = 0; i < index->count; ++i) {
-        if (index->entries[i].invalidation != REPORT_NONE) {
+        if (index->entries[i].report_pending) {
             *entry = index->entries[i];
-            index->entries[i].invalidation = REPORT_NONE;
+            index->entries[i].report_pending = false;
             found = true;
             break;
         }
@@ -403,19 +422,19 @@ bool shared_index_next_failure(SharedIndex *index, SharedFile *entry)
     return found;
 }
 
-int shared_index_open(SharedIndex *index, const char *name, uint64_t revision, SharedFile *entry)
+int shared_index_open(SharedIndex *index, const char *name, uint64_t *generation)
 {
     pthread_mutex_lock(&index->mutex);
+    /* SEARCH may observe a registration while its reply is still in flight.
+     * Wait only for this filename and release the index lock while waiting. */
+    while (index->online && index->publishing[0] != '\0' && strcmp(index->publishing, name) == 0)
+        pthread_cond_wait(&index->share_done, &index->mutex);
     size_t position = find_entry(index, name);
     int fd = -1;
     errno = ENODATA;
     if (index->online && position < index->count && index->entries[position].announced) {
-        if (index->entries[position].version.revision != revision) {
-            errno = ESTALE;
-        } else {
-            *entry = index->entries[position];
-            fd = shared_file_open(entry->path);
-        }
+        *generation = index->entries[position].generation;
+        fd = shared_file_open(index->entries[position].path);
     }
     pthread_mutex_unlock(&index->mutex);
     return fd;

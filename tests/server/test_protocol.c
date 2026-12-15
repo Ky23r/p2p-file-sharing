@@ -10,15 +10,9 @@ static void test_commands_and_replies(void)
     const char invalid[] = "SEARCH name\0bad";
     assert(strcmp(protocol_command(command, sizeof(command) - 1), CMD_SEARCH) == 0);
     assert(protocol_command(invalid, sizeof(invalid) - 1) == NULL);
-    assert(protocol_command("SEARCHING", sizeof("SEARCHING") - 1) == NULL);
-    assert(strcmp(protocol_command("ready", 5), CMD_READY) == 0);
     assert(strcmp(protocol_command("Report", 6), CMD_REPORT) == 0);
-    assert(protocol_parse_reason("SOURCE_CHANGED") == REPORT_SOURCE_CHANGED);
-    assert(protocol_parse_reason("source_changed") == REPORT_NONE);
-    assert(protocol_parse_reason("UNKNOWN") == REPORT_NONE);
-    assert(protocol_valid_sha256("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
-    assert(!protocol_valid_sha256("1234"));
-    assert(!protocol_valid_sha256("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeF"));
+    assert(protocol_command("ready", 5) == NULL);
+    assert(protocol_command("SEARCHING", sizeof("SEARCHING") - 1) == NULL);
 
     assert(protocol_status("200", 3) == STATUS_OK);
     assert(protocol_status("400", 3) == STATUS_BAD_REQUEST);
