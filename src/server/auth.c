@@ -16,6 +16,8 @@
 #define SALT_SIZE 16
 #define HASH_SIZE 32
 #define HASH_ITERATIONS 600000
+#define STRINGIFY_VALUE(x) #x
+#define STRINGIFY(x) STRINGIFY_VALUE(x)
 
 struct account {
     unsigned char salt[SALT_SIZE];
@@ -83,7 +85,7 @@ static int load_record(auth_store *store, char *line)
         *separator = '\0';
         fields[i] = separator + 1;
     }
-    if (!protocol_valid_username(fields[0]) || strcmp(fields[1], "600000") != 0 ||
+    if (!protocol_valid_username(fields[0]) || strcmp(fields[1], STRINGIFY(HASH_ITERATIONS)) != 0 ||
         find_account(store, fields[0]) != NULL) {
         errno = EINVAL;
         return -1;
