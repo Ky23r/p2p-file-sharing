@@ -29,7 +29,6 @@ and file transfer framing.
 | A reply is interrupted or active socket I/O fails | The affected connection ends. The server releases the ID and removes the session's shares. The client clears its search results and stops serving new uploads after control failure. |
 | Client is idle or its network disappears | Healthy idle connections stay open. TCP keepalive detects a lost connection, after which the server releases the ID and shares. |
 | The server cannot create a control session | The server attempts to send `503` and closes the incoming connection. |
-| Missing or different `HELLO` version | The server replies `400`. The client suggests checking the version and exits. Rebuild both sides together. |
 | Repeated `HELLO`, valid login credentials before `HELLO`, or a logged-in `SHARE` with a mismatched ID | The server replies `400` and preserves the existing session state. |
 | Unknown account, wrong password, or a protected command sent while logged out | The server replies `401`. The client can correct the credentials or log in and retry. |
 | Duplicate username on registration, or `REGISTER` or `LOGIN` while logged in | The server replies `409` and keeps the connection open. |
@@ -44,8 +43,8 @@ and file transfer framing.
 | User shares a directory, a file the client cannot read, or another local file with the same basename | The client rejects the operation before sending `SHARE` and keeps the existing catalog entry, if any. |
 | Saving `index.txt` fails during share or unshare | The client reports a local error and preserves the previous catalog and its serving state. |
 | Share is saved while logged out, or its first registration is rejected | The catalog entry stays pending. The next successful login or another `share PATH` can publish it. |
-| The source cannot be read consistently for SHA-256 | The client keeps the local entry and skips this registration. Fix the source and retry `share PATH`. |
-| `SHARE` succeeds but `READY` is rejected | The client disables this revision. Retry `share PATH`. A lost control response ends the session and clears its entries. |
+| Reading the first byte fails | Keep the saved entry and skip publication. Fix the source and retry `share PATH`. Immediate EOF is valid for an empty file. |
+| A `GET` arrives before the `SHARE` reply for that name | The worker waits for the reply and rechecks the listing. Losing control wakes waiting workers and disables service. |
 | Another `SHARE` is rejected for a readable file already advertised | The existing listing and upload access are preserved. |
 | The server rejects `UNSHARE` after local removal | The client stops serving new requests for the file and reports the rejection. Repeat `unshare NAME` to withdraw the listing. The withdrawal also occurs on logout or disconnect. |
 | The `UNSHARE` reply is lost after local removal | The client ends the failed control connection. The saved catalog keeps the file removed on the next login. |
@@ -57,22 +56,20 @@ and file transfer framing.
 | Situation | Handling |
 | --- | --- |
 | Invalid peer request | The uploader attempts to send `400` and closes the peer connection. |
-| The filename has no active share (never shared, pending publication, or withdrawn), or the shared file is missing or inaccessible | The uploader attempts to send `404` and closes the peer connection. |
-| A temporary error prevents opening the source | The uploader attempts to send `503` and closes the peer connection. |
+| The filename has no active share (never shared, rejected, or withdrawn), or the shared file is missing or inaccessible | The uploader attempts to send `404` and closes the peer connection. |
+| Opening or inspecting the source or starting an `inotify` watch fails temporarily | The uploader attempts to send `503` and closes the peer connection. |
 | Peer connection is refused or times out, the reply is malformed, or the stream ends before a complete final frame | The downloader reports a failed transfer and removes its temporary file when possible. |
-| Another ID uses the port, the revision is stale or the source changed before `GET` | The peer returns `409`. The downloader reports `STALE` and discards its temporary file. Search again. |
-| The uploader detects a source change after `200` | It closes the connection before `<end>` and reports `SOURCE_CHANGED`. The incomplete transfer is discarded. |
-| Wrong byte count or a digest mismatch despite correct length | The downloader reports `TRANSFER` or `INTEGRITY`, removes its temporary file and preserves the destination. |
+| A different ID uses the old port | The peer returns `409`. The downloader discards the temporary file and sends `REPORT`. Search again. |
+| The file changed before it was opened | The uploader serves the current contents of the shared name. |
+| The source changes or a read fails during transfer | The uploader closes before `<end>`, marks the local entry pending and reports the failure. The downloader discards the partial file and reports the failed transfer. |
 | Temporary file cleanup fails | The client warns on stderr and retains the primary result. Check directory permissions and any leftover file. |
 | Destination exists, or local creation, write, sync, or publication fails | The downloader reports a local file error, preserves any existing destination, and removes its temporary file when possible. |
 | Client is interrupted or exits | The client closes its sockets, restores terminal echo if needed, and discards incomplete downloads when possible. Completed downloads are retained. |
 | Server shuts down | The server closes active connections and discards the in-memory index. Accounts persist across restart. |
 
-Under the [REPORT rules](PROTOCOL.md#report), the downloader reports
-peer and network failures while its session is active. The server records
-the last failure for the exact listing. Only the owner's `SOURCE_MISSING`
-or `SOURCE_CHANGED` withdraws that revision. Detection occurs on open or
-during upload. The owner can republish with `share PATH`, remove the entry
-with `unshare NAME` or log in again to republish readable files. The
-downloader can select another peer. Logout or disconnect removes all
-listings for that session.
+Under the [REPORT rules](PROTOCOL.md#report), the server logs downloader
+reports. An owner report withdraws that name from its session. Restore the
+source and run `share PATH` or log in again to republish. Use `unshare NAME`
+to remove the saved entry. Local disk failures and cancellation do not
+trigger reports. A rejected report or a lost reply ends the session. The
+server clears that session's listings. Unsent reports do not carry over.

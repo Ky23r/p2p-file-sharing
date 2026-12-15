@@ -9,12 +9,13 @@ POSIX sockets, pthreads, and OpenSSL. Ubuntu 20.04 is the project target.
 Install `build-essential`, `libssl-dev`, and `python3`, then run `make`.
 Run `make test` for the C checks and Python TCP integration tests.
 
-Build and restart the server and **all** peers together. Wire protocol v2
-requires `HELLO <id> <port> 2`. A v1 binary cannot join a v2 session.
-Keep existing accounts, ID files, catalogs and downloads. The terminal
-commands are unchanged.
+Build and restart the server and all peers together. You can keep existing
+accounts, ID files, catalogs and downloads. The server prints `READY` in
+its terminal once it is listening. This is a local startup message.
+On Ubuntu the uploader uses `inotify` and `/proc/self/fd` to watch a local
+file while it is being read. A failed watch setup returns `503`.
 
-Start the server in its own terminal and wait for `READY`.
+Start the server in its own terminal.
 
 ```sh
 ./server
@@ -81,19 +82,19 @@ then `download NUMBER` with the number shown for the desired peer. Search
 displays `Found <count>` before the numbered results. A completed download
 is saved under the requested filename in the download directory.
 
-After login the client reads each saved source to compute SHA-256. Sharing
-a new file or publishing it again also reads it once. A file becomes
-discoverable after the owner enables uploads for the assigned revision
-and sends `READY`. The downloader verifies the selected owner, revision,
-length and digest before publishing a file. Existing destinations are
-preserved. The client reserves its catalog path at startup.
+The client sends `HELLO <id> <port>` at startup and reannounces readable
+files after login with `SHARE <id> <filename>`. A search returns the ID,
+IPv4 address and port of each matching peer. Downloads use
+`GET <owner-id> <filename>` to check the selected peer even if a port has changed hands.
+The peer opens the current file when it receives the request. An interrupted
+transfer leaves the destination untouched.
 
-If the owner detects a missing or changed source on a download request,
-it reports that revision for withdrawal. The local entry becomes `pending`.
-Restore the source and run `share PATH` to publish it again, or use
-`unshare NAME` to remove it. Search again after a stale result. A downloader
-report alone records the error and leaves the owner's listing available.
-Local disk errors and cancellation do not trigger peer reports.
+If a download fails, the downloader sends `REPORT <owner-id> <filename>`.
+The server logs this observation. Only the owner's own report withdraws a
+source that disappeared or changed during upload. The local entry stays
+`pending` so the owner can restore the file and run `share PATH` again.
+`unshare NAME` removes the saved entry. Local disk errors and cancellation
+do not trigger reports. The catalog path is reserved at startup.
 
 ## Project structure
 

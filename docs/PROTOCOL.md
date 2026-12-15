@@ -1,17 +1,12 @@
-# P2P file-sharing protocol v2
+# P2P file-sharing protocol
 
 [Tiếng Việt](PROTOCOL.vi.md)
-
-**Upgrade the server and all clients together.** The old and new binaries
-reject each other's `HELLO`. Accounts, `config.txt`, `index.txt` and existing
-downloads keep their formats. Reconnect and log in to publish saved files.
 
 ## Architecture
 
 The server manages accounts, sessions, and an in-memory index of shared
 files. Each active index entry associates a client ID, the IPv4 address of
-its control connection, its peer listening port, and the files it shares.
-Each file has a name, revision, size, SHA-256, readiness flag and last failure.
+its control connection, its peer listening port, and the filenames it shares.
 
 The system uses IPv4 TCP for two kinds of connections.
 
@@ -24,7 +19,7 @@ The system uses IPv4 TCP for two kinds of connections.
 - End each protocol line with CRLF (`\r\n`). Separate the command and its
   arguments with a single ASCII space. Command names are case-insensitive.
 - The control server processes requests in receive order. The maximum line
-  length, including CRLF, is 65,537 bytes on the control connection and 803 bytes
+  length, including CRLF, is 65,537 bytes on the control connection and 782 bytes
   on the peer connection. A read or write during an exchange has a 30-second
   inactivity timeout. The server waits for the start of an idle client's next
   command using TCP keepalive. Probes start after 60 idle seconds, run 10 seconds
@@ -35,10 +30,6 @@ The system uses IPv4 TCP for two kinds of connections.
   plaintext on the control connection. Use the application on a trusted network.
 - Client IDs and ports are unsigned decimal values. An ID ranges from 0 to
   4,294,967,295 and a port from 1 to 65,535.
-- `size` is the byte count from 0 to 2⁶⁴−1. `rev` is a revision from
-  1 to 2⁶⁴−1. Both use unsigned decimal. `sha256` is the lowercase
-  64-digit hexadecimal SHA-256 of all file bytes in order, excluding
-  frame headers. Revisions distinguish publications even for identical files.
 - A filename is a case-sensitive basename of 1–255 bytes. The names `.` and
   `..`, slashes, backslashes, and ASCII control bytes are invalid. Send ASCII
   letters, digits, and `-`, `.`, `_`, and `~` literally. Encode other
@@ -56,8 +47,7 @@ session's shares while retaining the announcement for a later login on the
 same connection. Disconnect releases the ID, shares, and announcement.
 
 Control replies use `<code>\r\n` with a three-digit response code. A
-successful `SHARE` adds a revision and a successful `SEARCH` adds a
-result count on the same line.
+successful `SEARCH` adds a result count on the same line.
 The server validates request syntax before checking session state. It
 replies `400` to a malformed or unsupported command and continues reading
 requests. If a line exceeds the limit, the server attempts to send `400`
@@ -71,9 +61,7 @@ connection without a reply.
 
 ### HELLO
 
-`HELLO <id> <port> 2` announces the client's ID, listening port and
-protocol version. The last argument must be the literal `2`. A missing or
-different version receives `400`. The server accepts `REGISTER` before `HELLO`.
+`HELLO <id> <port>` announces the client's ID and listening port.
 
 | Scenario | Reply |
 | --- | --- |
@@ -124,61 +112,53 @@ the same time, restart one with a separate `--config` file for a different ID.
 
 ### SHARE
 
-`SHARE <id> <filename> <size> <sha256>` stages a revision hidden from
-`SEARCH`. Different clients can share the same name with different contents.
+`SHARE <id> <filename>` registers a filename in the current session's shares.
 
 | Scenario | Reply |
 | --- | --- |
-| The logged-in client supplies its own ID and the server creates or replaces its entry for this name. | `200 <rev>` |
-| Invalid syntax, size, digest, name or session ID. | `400` |
-| Valid request while logged out. | `401` |
-| Allocation failure or revision exhaustion. The old listing stays intact. | `500` |
+| The client is logged in, the ID matches, and the filename is added to the index. | `200` |
+| The same session already advertises the filename under the same ID. The server keeps a single listing. | `200` |
+| The ID or filename is invalid, or the number of arguments is wrong. | `400` |
+| The client sends a valid request while logged out. | `401` |
+| The client is logged in and the supplied ID differs from the session's ID. | `400` |
+| The server encounters an internal error while adding the listing. | `500` |
 
-The client saves the name and path locally first. It rejects a directory
-or a different local path with the same basename. To publish a file, it
-streams the source through SHA-256 and checks the byte count and file
-metadata before and after reading. The server increments a process-wide
-revision on every successful registration. Republishing replaces the
-previous entry with a pending one and clears the last failure. A server
-restart discards all sessions and their index entries.
+The client saves readable regular files in its local catalog and advertises
+them when logged in. A directory or a different local file with the same
+basename is rejected locally, so the operation produces no server reply.
+Different clients may share the same filename.
 
-### READY
-
-`READY <filename> <rev>` makes the owner's entry discoverable. After
-`200 <rev>` the client enables `GET` for that revision before sending `READY`.
-The CLI prints `Shared` after the `200` reply. Other peers can already find
-and retrieve the file while that reply is in flight.
-
-| Scenario | Reply |
-| --- | --- |
-| Matching session, filename and revision, including repeats. | `200` |
-| Invalid syntax. | `400` |
-| Logged out. | `401` |
-| Missing entry or stale revision. | `409` |
+The client probes one byte before sending `SHARE`. Immediate EOF is valid
+for an empty file. A `GET` arriving while a `SHARE` for that name is in
+flight waits on a condition variable, then checks the share again. The
+index mutex is released while waiting. Rejection keeps the previous state,
+so a rejected first share cannot expose the source.
 
 ### REPORT
 
-`REPORT <owner-id> <rev> <filename> <reason>` reports a problem over
-the sender's control connection. The server matches owner, name and
-revision under one lock. Reason strings are case-sensitive.
+`REPORT <owner-id> <filename>` reports a download failure on the control
+connection. The downloader uses the owner ID from its search result.
+The uploader uses its own ID. The server knows the sender from the session.
 
-| Sender | Reasons | Effect on a matching entry |
-| --- | --- | --- |
-| Owner | `SOURCE_MISSING` for a missing or inaccessible source, `SOURCE_CHANGED` for a detected change | Withdraw only this revision. The local catalog retains the file as `pending`. |
-| Downloader | `NOT_FOUND` for 404, `STALE` for 409, `UNAVAILABLE` for 503 | Record the latest reason and keep the entry discoverable. |
-| Downloader | `CONNECT`, `TIMEOUT`, `TRANSFER` or `INTEGRITY` for connection, inactivity, framing/stream or digest failure | Same effect. Cancellation and local storage failures stay local. |
+| Scenario | Handling and reply |
+| --- | --- |
+| Invalid syntax, ID or filename | `400` |
+| Logged out | `401` |
+| The downloader observes a connection failure, timeout, peer error or incomplete transfer | Log the observation, keep all sources and reply `200`. A failed request alone cannot establish that the file is gone. |
+| The owner detects a missing or unreadable file or a change during upload | Remove that name from the owner's session, log the report and reply `200` even if already removed. |
 
-The server returns `200` even for a missing or superseded entry. The
-log distinguishes `effect=recorded`, `unchanged`, `ignored` and `withdrawn`.
-Invalid syntax, unknown reasons and role violations receive `400`.
-A valid request while logged out receives `401`. Upload workers mark
-invalidated entries and wake the control monitor through `eventfd`.
-The monitor serializes exchanges with CLI commands. Session loss clears
-that session's entries and discards pending notifications.
+For example, if client 10 downloads from 20, both might send
+`REPORT 20 my%20notes.txt`. Only the message from session 20 removes the
+listing. Either ordering works. The upload worker marks the local entry
+pending and wakes the control monitor via `eventfd`. A local counter keeps
+old workers from revoking later shares. The monitor serializes reports with
+CLI requests on the same connection. A successful new share clears any
+unsent failure for the old share. Local storage failures and cancellation
+do not trigger reports. Losing a session clears its listings.
 
 ### UNSHARE
 
-`UNSHARE <filename>` removes a pending or ready entry from the current session.
+`UNSHARE <filename>` removes a filename from the current session's shares.
 
 | Scenario | Reply |
 | --- | --- |
@@ -206,15 +186,13 @@ following lines.
 
 ```text
 200 2
-12 127.0.0.1 9001 7 3 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
-34 127.0.0.1 9002 8 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+12 127.0.0.1 9001
+34 127.0.0.1 9002
 ```
 
-Exactly `count` rows of `<id> <IPv4> <port> <rev> <size> <sha256>` follow
-the status line. The example rows describe `abc` and an empty file.
-The server selects ready entries with the exact filename, excludes the
-requester, and sorts rows by ascending ID. `200 0` completes an empty
-result. A search error consists
+Exactly `count` rows of `<id> <IPv4> <port>` follow the status line. The
+server matches the exact filename, excludes the requester, and sorts rows
+by ascending ID. `200 0` completes an empty result. A search error consists
 of a single status line.
 
 The client clears its previous selection when it starts a search. It
@@ -228,20 +206,22 @@ unavailable before download.
 ### GET
 
 The downloader connects to the selected peer and sends
-`GET <owner-id> <rev> <filename>`. Each connection serves one request.
-The uploader checks its own ID and the active filename and revision. The
-first result above would produce `GET 12 7 my%20notes.txt`.
+`GET <owner-id> <filename>`, for example `GET 12 my%20notes.txt`.
+Each connection serves one request. The uploader checks the target ID
+before opening an active share. This catches a different peer reusing
+the port. A search selects an owner and a name. Changes made before
+the file is opened are reflected in the downloaded contents.
 
 | Scenario | Reply |
 | --- | --- |
 | The uploader opens the shared file. | `200` followed by file frames. |
-| The filename, argument count, or line syntax is invalid. | `400` |
+| The ID, filename, argument count, or line syntax is invalid. | `400` |
 | The peer receives a command other than `GET`. | `400` |
 | The request line exceeds the peer connection's limit. | `400` |
-| The filename has no active share. This includes files never shared, pending publication, or withdrawn. | `404` |
+| The filename has no active share. This includes files never shared, rejected, or withdrawn. | `404` |
 | The shared file is missing or inaccessible. | `404` |
-| Wrong owner, stale revision or change detected before transmission. | `409` |
-| A temporary error prevents the uploader from opening the source. | `503` |
+| The target ID differs from the listening peer. Search again. | `409` |
+| Opening or inspecting the source or starting an `inotify` watch fails temporarily. | `503` |
 
 For an error reply, the uploader attempts to send the status line and
 closes the peer connection. If the uploader reaches EOF or times out
@@ -265,14 +245,13 @@ example, the following stream carries `abcde`.
 200\r\n<data> 3\r\nabc<end> 2\r\nde
 ```
 
-The uploader bounds reads by `size`. Before `200` and before `<end>` it
-compares device, inode, size, mtime and ctime with the values observed
-when hashing. A change detected after `200` closes the stream before the
-final frame. The downloader counts bytes and hashes the payload while
-writing. Both must match the selected `SEARCH` row before `fsync` and
-`linkat`. A mismatch discards the temporary file. The digest checks the
-content against the server's metadata. The plaintext transport still
-requires a trusted network.
+The uploader bounds reads by the initial size. During a transfer, Linux
+`inotify` watches the open file via `/proc/self/fd` to catch writes with the
+same timestamp. Before sending `<end>` the uploader checks for events and
+rechecks size, mtime and ctime on the open file. A source change
+or a read failure ends the stream without a final frame. The downloader
+requires every declared payload and the final frame. Without a content
+checksum the protocol cannot detect all same-length substitutions.
 
 An empty file uses `200\r\n<end> 0\r\n`. The downloader writes to a temporary
 file, receives the final frame in full, and syncs the data before publishing
@@ -283,15 +262,13 @@ fails. EOF before the complete final frame is a failed download.
 
 | Location | Contents |
 | --- | --- |
-| Server memory | Active client IDs, IPv4 addresses, listening ports, names, revisions, sizes, hashes, readiness and latest failures. |
+| Server memory | Active client IDs, IPv4 addresses, listening ports, and shared filenames. |
 | Account database | Usernames and salted password hashes. |
 | Service log | UTC records of startup, shutdown, connections, and request outcomes. |
 | `config.txt` | The client's persistent decimal ID. |
 | `index.txt` | Shared basenames and absolute paths, encoded as hexadecimal fields separated by a tab, one record per line. |
 
-The client reserves an empty `index.txt` on startup if missing. After login,
-it rehashes and republishes readable catalog entries. Revisions and hashes
-live in memory only.
+After login, the client republishes readable files saved in its catalog.
 
 ## Response code summary
 
@@ -302,7 +279,7 @@ live in memory only.
 | `200` | The request succeeds. This includes an empty `SEARCH`, a repeated `SHARE`, and an `UNSHARE` for an absent listing. |
 | `400` | The request is malformed, unsupported, or too long, or it violates a protocol rule such as sending a second `HELLO` or using the wrong ID. |
 | `401` | The command requires login, or the supplied login credentials are incorrect. |
-| `409` | The username is already registered, a logged-in client sends `REGISTER` or `LOGIN`, or another session already uses the ID for `LOGIN`, or `READY` refers to a missing revision. |
+| `409` | The username is already registered, a logged-in client sends `REGISTER` or `LOGIN`, or another session already uses the ID announced for `LOGIN`. |
 | `500` | An internal error occurs while processing an account, `SHARE`, or `SEARCH` request. |
 | `503` | The server cannot set up a new control session and closes the connection. |
 
@@ -313,5 +290,5 @@ live in memory only.
 | `200` | The uploader opens the shared file and starts sending frames. |
 | `400` | The peer receives an invalid `GET`, an unsupported command, or an oversized request line. |
 | `404` | The file has no active share, is missing, or is inaccessible. |
-| `409` | Wrong owner ID, revision or changed source. Search again before retrying. |
-| `503` | A temporary error prevents the uploader from opening the source. |
+| `409` | The peer ID differs from the requested owner. |
+| `503` | Opening or inspecting the source or starting an `inotify` watch fails temporarily. |

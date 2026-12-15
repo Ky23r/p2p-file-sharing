@@ -1,18 +1,12 @@
-# Giao thức chia sẻ file P2P v2
+# Giao thức chia sẻ file P2P
 
 [English](PROTOCOL.md)
-
-**Nâng cấp cùng lúc cả server và mọi client.** Bản cũ thiếu phiên bản trong
-`HELLO` và thiếu thông tin kiểm tra file. Hai phiên bản từ chối nhau ở bước
-khai báo. Giữ nguyên tài khoản, `config.txt`, `index.txt` và các file đã tải.
-Kết nối lại và đăng nhập để đăng lại các file đã lưu.
 
 ## Kiến trúc
 
 Server quản lý tài khoản, phiên đăng nhập và chỉ mục file chia sẻ trong bộ
-nhớ. Chỉ mục lưu ID, địa chỉ IPv4, cổng nhận yêu cầu tải file và danh sách file
-của từng phiên. Mỗi mục có tên, mã lần chia sẻ do server cấp (`rev`),
-kích thước, SHA-256, cờ sẵn sàng và lý do lỗi tải gần nhất.
+nhớ. Chỉ mục lưu ID, địa chỉ IPv4, cổng nhận yêu cầu tải file và tên các
+file mà mỗi client đang chia sẻ.
 
 Ứng dụng dùng TCP qua IPv4 cho hai loại kết nối.
 
@@ -26,7 +20,7 @@ kích thước, SHA-256, cờ sẵn sàng và lý do lỗi tải gần nhất.
 - Mỗi dòng kết thúc bằng CRLF (`\r\n`). Tên lệnh và các đối số cách nhau
   đúng một dấu cách ASCII. Tên lệnh không phân biệt hoa thường.
 - Server xử lý lệnh theo thứ tự nhận. Tính cả CRLF, mỗi dòng dài tối đa
-  65.537 byte trên control connection và 803 byte trên peer connection.
+  65.537 byte trên control connection và 782 byte trên peer connection.
   Khi trao đổi dữ liệu, mỗi lần đọc hoặc ghi chờ tối đa 30 giây. Trong lúc
   chờ client gửi lệnh mới, server dùng TCP keepalive để phát hiện mất kết
   nối. Gói thăm dò đầu tiên được gửi sau 60 giây không có lưu lượng. Các
@@ -38,10 +32,6 @@ kích thước, SHA-256, cờ sẵn sàng và lý do lỗi tải gần nhất.
   dạng plaintext trên control connection. Chỉ dùng ứng dụng trong mạng tin cậy.
 - ID client và cổng được ghi bằng số thập phân không dấu. ID nằm trong
   khoảng từ 0 đến 4.294.967.295, cổng từ 1 đến 65.535.
-- `size` là số byte từ 0 đến 2⁶⁴−1. `rev` là số từ 1 đến 2⁶⁴−1.
-  Hai trường dùng số thập phân không dấu. `sha256` gồm đúng 64 ký tự
-  hex viết thường, tính trên toàn bộ byte file theo thứ tự, bỏ qua header.
-  `rev` phân biệt các lần đăng ký, kể cả khi nội dung giống nhau.
 - Chỉ gửi tên file, bỏ phần đường dẫn. Tên dài 1–255 byte và phân biệt hoa
   thường. Tên `.`, `..` hay tên chứa dấu `/`, `\` hoặc ký tự điều khiển
   ASCII đều không hợp lệ. Giữ nguyên chữ cái ASCII, chữ số và các ký tự
@@ -62,8 +52,8 @@ phiên. Client có thể dùng lại thông tin đã khai báo để đăng nh�
 cùng kết nối. Khi kết nối đóng, server xóa cả thông tin khai báo.
 
 Trên control connection, phản hồi có dạng `<code>\r\n`, với response code
-gồm ba chữ số. Khi thành công, `SHARE` thêm `rev` và `SEARCH` thêm số lượng
-kết quả vào dòng trạng thái. Server kiểm tra cú pháp trước khi kiểm tra
+gồm ba chữ số. Riêng `SEARCH` thành công có thêm số lượng kết quả trên cùng
+dòng. Server kiểm tra cú pháp trước khi kiểm tra
 trạng thái đăng nhập. Nếu lệnh sai cú pháp hoặc không được hỗ trợ,
 server trả `400` rồi tiếp tục nhận lệnh. Nếu dòng quá dài, server cố gửi
 `400` rồi đóng kết nối. Nếu không tạo được phiên, server cố gửi `503`
@@ -75,9 +65,7 @@ EOF hoặc timeout trước khi đọc hết dòng lệnh đã bắt đầu, ser
 
 ### HELLO
 
-`HELLO <id> <port> 2` khai báo ID, cổng lắng nghe và phiên bản.
-Trường cuối phải là ký tự `2`. Thiếu hoặc khác phiên bản nhận `400`.
-Server cho phép `REGISTER` trước `HELLO`.
+`HELLO <id> <port>` khai báo ID và cổng lắng nghe của client.
 
 | Tình huống | Phản hồi |
 | --- | --- |
@@ -129,60 +117,53 @@ dùng ID khác.
 
 ### SHARE
 
-`SHARE <id> <filename> <size> <sha256>` đăng ký một phiên bản chưa xuất hiện
-trong `SEARCH`. Hai peer có thể chia sẻ cùng tên với nội dung khác nhau.
+`SHARE <id> <filename>` đăng ký chia sẻ tên file cho phiên hiện tại.
 
 | Tình huống | Phản hồi |
 | --- | --- |
-| Client đã đăng nhập, ID khớp và server thêm hoặc thay thế mục cho tên này. | `200 <rev>` |
-| Sai cú pháp, kích thước, hash, tên file hoặc ID của phiên. | `400` |
-| Yêu cầu đúng cú pháp nhưng chưa đăng nhập. | `401` |
-| Lỗi cấp phát hoặc hết số thứ tự. Mục cũ được giữ nguyên. | `500` |
+| Client đã đăng nhập, ID khớp và server thêm tên file vào chỉ mục. | `200` |
+| Phiên này đã chia sẻ tên file với cùng ID. Server giữ đúng một mục trong chỉ mục. | `200` |
+| ID hoặc tên file không hợp lệ, hoặc số đối số không đúng. | `400` |
+| Client gửi yêu cầu hợp lệ khi chưa đăng nhập. | `401` |
+| Client đã đăng nhập nhưng ID trong yêu cầu không khớp ID của phiên. | `400` |
+| Server gặp lỗi nội bộ khi thêm mục chia sẻ. | `500` |
 
-Client lưu tên và đường dẫn trước. Client từ chối thư mục và đường dẫn
-khác trùng tên. Khi đăng ký, client đọc file theo khối để tính SHA-256,
-kiểm tra kích thước và so sánh thông tin file trước và sau lần đọc.
-Server tăng `rev` theo từng lần đăng ký thành công trong vòng đời tiến trình.
-Khi đăng lại cùng tên, server thay mục cũ bằng mục mới đang chờ, xóa lỗi
-cũ và cấp `rev` mới. Server khởi động lại sẽ hủy cả phiên và chỉ mục.
+Client lưu tên và đường dẫn của các file thông thường mà nó đọc được.
+Khi đã đăng nhập, client gửi `SHARE` để đăng ký với server. Nếu người dùng
+chọn một thư mục hoặc một file ở đường dẫn khác nhưng trùng tên với file
+đã lưu trong danh sách, client từ chối ngay trên máy trước khi gửi
+`SHARE`. Các client khác nhau có thể chia sẻ file cùng tên.
 
-### READY
-
-`READY <filename> <rev>` đưa mục của chính phiên gửi vào kết quả tìm kiếm.
-Sau khi nhận `200 <rev>`, client cho phép `GET` đúng phiên bản rồi mới
-gửi `READY`. CLI in `Shared` khi nhận `200` cho `READY`. Khi phản hồi này
-đang trên đường về, peer khác đã có thể tìm và tải file.
-
-| Tình huống | Phản hồi |
-| --- | --- |
-| Đúng phiên, tên và `rev`, kể cả khi lặp lại. | `200` |
-| Sai cú pháp. | `400` |
-| Chưa đăng nhập. | `401` |
-| Không có mục tương ứng hoặc `rev` đã cũ. | `409` |
+Client thử đọc một byte trước khi gửi `SHARE`. EOF ngay là hợp lệ với file
+rỗng. Nếu `GET` đến trong lúc đang chờ phản hồi `SHARE` cho cùng tên, luồng
+gửi chờ bằng biến điều kiện rồi kiểm tra lại trạng thái. Client không giữ
+khóa chỉ mục trong lúc chờ mạng. Lần đăng ký đầu bị từ chối sẽ không mở
+nguồn cho peer khác. Đăng ký lại bị từ chối vẫn giữ chia sẻ đã được chấp nhận.
 
 ### REPORT
 
-`REPORT <owner-id> <rev> <filename> <reason>` báo sự cố trên control
-connection của người gửi. Server đối chiếu đúng ID chủ, tên và `rev`
-trong một lần giữ khóa. `reason` phân biệt chữ hoa và chữ thường.
+`REPORT <owner-id> <filename>` báo một lần tải lỗi qua kết nối điều khiển.
+`owner-id` lấy từ dòng tìm kiếm đã chọn hoặc từ ID của chính chủ file.
+Server biết ID bên gửi qua phiên đăng nhập.
 
-| Bên gửi | Lý do | Tác động khi khớp |
-| --- | --- | --- |
-| Chủ file | `SOURCE_MISSING` khi không còn mở được nguồn, `SOURCE_CHANGED` khi phát hiện thay đổi | Gỡ đúng mục đó. Giữ ý định chia sẻ trong catalog của chủ ở trạng thái `pending`. |
-| Bên tải | `NOT_FOUND` khi nhận 404, `STALE` khi nhận 409, `UNAVAILABLE` khi nhận 503 | Ghi lý do gần nhất, giữ mục trong kết quả tìm kiếm. |
-| Bên tải | `CONNECT`, `TIMEOUT`, `TRANSFER` hoặc `INTEGRITY` khi kết nối lỗi, hết hạn, luồng sai hoặc SHA-256 sai | Cùng cách ghi nhận. Lỗi lưu cục bộ và hủy do tín hiệu được xử lý tại máy tải. |
+| Tình huống | Xử lý và phản hồi |
+| --- | --- |
+| Sai cú pháp, ID hoặc tên file | `400` |
+| Chưa đăng nhập | `401` |
+| Bên tải báo không kết nối được, hết hạn, peer trả lỗi hoặc luồng truyền dở | Ghi log, giữ danh sách nguồn và trả `200`. Một máy gặp lỗi chưa chứng minh nguồn đã mất. |
+| Chủ file xác nhận nguồn mất, không đọc được hoặc đổi trong lúc truyền | Gỡ đúng tên của phiên chủ, ghi log và trả `200` kể cả khi mục đã được gỡ. |
 
-Server trả `200` kể cả khi mục đã biến mất hoặc được thay thế. Log phân
-biệt `effect=recorded`, `unchanged`, `ignored` và `withdrawn`. Sai cú pháp,
-lý do lạ hay dùng sai vai trò nhận `400`. Yêu cầu đúng cú pháp khi chưa
-đăng nhập nhận `401`. Worker upload chỉ đánh dấu lỗi và đánh thức luồng
-giám sát qua `eventfd`. Luồng này dùng chung khóa trao đổi control với
-CLI. Nếu mất phiên, server dọn các mục của phiên. Báo lỗi chưa gửi không
-được phát lại ở phiên sau.
+Ví dụ, khi client 10 tải từ 20, cả hai có thể gửi `REPORT 20 a%20b.txt`.
+Chỉ báo cáo từ phiên 20 rút mục. Thứ tự hai báo cáo không ảnh hưởng kết quả.
+Trên máy chủ file, worker đánh dấu `pending` và báo cho luồng giám sát qua
+`eventfd`. Một bộ đếm cục bộ giúp bỏ qua lỗi của worker từ lần chia sẻ cũ.
+Luồng giám sát gửi báo cáo theo thứ tự với các lệnh của CLI trên cùng kết nối.
+Đăng lại thành công xóa báo cáo cũ chưa gửi. Lỗi lưu trên máy tải hoặc thao
+tác hủy không gây báo cáo. Mất phiên thì server dọn các mục của phiên.
 
 ### UNSHARE
 
-`UNSHARE <filename>` gỡ cả mục đang chờ hoặc đã sẵn sàng của phiên hiện tại.
+`UNSHARE <filename>` gỡ tên file khỏi danh sách chia sẻ của phiên hiện tại.
 
 | Tình huống | Phản hồi |
 | --- | --- |
@@ -209,15 +190,13 @@ Ví dụ dưới đây là một phản hồi cho lệnh `SEARCH my%20notes.txt`
 
 ```text
 200 2
-12 127.0.0.1 9001 7 3 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
-34 127.0.0.1 9002 8 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+12 127.0.0.1 9001
+34 127.0.0.1 9002
 ```
 
 Sau dòng trạng thái là đúng `count` dòng theo định dạng
-`<id> <IPv4> <port> <rev> <size> <sha256>`. Hai dòng ví dụ tương ứng
-nội dung `abc` và file rỗng. Server chỉ trả các mục khớp tên đã nhận
-`READY`, bỏ qua client đang tìm và sắp xếp theo ID tăng dần.
-Nếu không có kết quả, server
+`<id> <IPv4> <port>`. Server tìm theo tên file chính xác, bỏ qua client
+đang tìm và sắp xếp kết quả theo ID tăng dần. Nếu không có kết quả, server
 chỉ trả `200 0`. Nếu tìm kiếm gặp lỗi, server chỉ gửi một dòng chứa
 response code.
 
@@ -232,20 +211,21 @@ có thể đã bị gỡ.
 ### GET
 
 Client tải file kết nối trực tiếp tới peer được chọn và gửi
-`GET <owner-id> <rev> <filename>`. Mỗi kết nối xử lý một yêu cầu.
-Peer đối chiếu ID với cấu hình của mình rồi tra tên và `rev` trong danh sách
-đang chia sẻ. Ví dụ, chọn dòng đầu ở trên sẽ gửi `GET 12 7 my%20notes.txt`.
+`GET <owner-id> <filename>`, ví dụ `GET 12 my%20notes.txt`. Mỗi kết nối
+xử lý một yêu cầu. Peer đối chiếu ID đích trước khi mở tên trong danh sách
+chia sẻ. ID giúp phát hiện cổng đã chuyển sang peer khác. Kết quả tìm kiếm
+chọn chủ và tên. Nếu chủ cập nhật file trước khi mở, máy tải nhận bản hiện tại.
 
 | Tình huống | Phản hồi |
 | --- | --- |
 | Peer mở được file đang chia sẻ. | `200`, theo sau là các frame dữ liệu. |
-| Tên file, số đối số hoặc cú pháp dòng không hợp lệ. | `400` |
+| ID đích, tên file, số đối số hoặc cú pháp dòng không hợp lệ. | `400` |
 | Peer nhận lệnh khác `GET`. | `400` |
 | Dòng yêu cầu vượt giới hạn của peer connection. | `400` |
-| Tên file chưa từng chia sẻ, đang chờ đăng ký chia sẻ hoặc đã bị gỡ. | `404` |
+| Tên chưa được chia sẻ, chưa được chấp nhận hoặc đã bị gỡ. | `404` |
 | File đang được chia sẻ nhưng không còn trên đĩa hoặc không truy cập được. | `404` |
-| ID đích khác, lần chia sẻ đã cũ hoặc file thay đổi trước khi gửi. | `409` |
-| Peer gặp lỗi tạm thời khi mở file nguồn. | `503` |
+| ID đích khác ID của peer đang nghe cổng. Tìm lại để chọn đúng peer. | `409` |
+| Lỗi tạm thời khi mở nguồn, đọc thông tin file hoặc tạo theo dõi `inotify`. | `503` |
 
 Khi gặp lỗi, peer cố gửi response code rồi đóng kết nối. Nếu gặp EOF hoặc
 timeout trong lúc vẫn đang chờ đọc dòng yêu cầu, peer đóng kết nối mà
@@ -268,14 +248,13 @@ header. Ví dụ sau truyền nội dung `abcde`.
 200\r\n<data> 3\r\nabc<end> 2\r\nde
 ```
 
-Peer giới hạn số byte đọc theo `size`. Trước `200` và trước khi gửi
-`<end>`, peer so sánh thiết bị, inode, kích thước, mtime và ctime với
-thông tin lúc tính hash. Nếu phát hiện thay đổi sau `200`, peer đóng kết
-nối trước frame cuối. Bên nhận kiểm tra tổng số byte và tính SHA-256
-trong lúc ghi. Cả hai phải khớp với dòng `SEARCH` đã chọn trước khi
-`fsync` và `linkat`. Sai lệch khiến client hủy bản tạm. Hash kiểm tra
-nội dung so với thông tin do server cung cấp. Kết nối TCP vẫn ở dạng
-rõ và cần môi trường tin cậy.
+Bên gửi giới hạn số byte đọc theo kích thước khi mở. Trong mỗi lượt tải,
+Linux `inotify` theo dõi file qua `/proc/self/fd` để phát hiện cả lần ghi
+cùng mốc thời gian. Trước khi phát `<end>`, peer kiểm tra sự kiện và đối
+chiếu kích thước, mtime và ctime trên cùng file đang mở. Nếu nguồn
+thay đổi hoặc đọc lỗi, peer đóng kết nối mà không báo hoàn tất. Bên nhận
+đòi đủ từng payload và frame cuối. Giao thức không truyền checksum nên
+không phát hiện được mọi trường hợp sai nội dung có cùng độ dài.
 
 Với file rỗng, peer gửi `200\r\n<end> 0\r\n`. Client ghi dữ liệu vào
 file tạm. Khi đã nhận đủ frame cuối và đồng bộ dữ liệu xuống đĩa,
@@ -287,15 +266,14 @@ client báo lỗi và giữ nguyên file đó. Nếu kết nối đóng trước
 
 | Nơi lưu | Nội dung |
 | --- | --- |
-| Bộ nhớ server | ID client đang hoạt động, địa chỉ IPv4, cổng nhận yêu cầu tải file và các mục chia sẻ gồm tên, `rev`, số byte, SHA-256, cờ sẵn sàng và lỗi gần nhất. |
+| Bộ nhớ server | ID client đang hoạt động, địa chỉ IPv4, cổng nhận yêu cầu tải file và các tên file đang chia sẻ. |
 | Cơ sở dữ liệu tài khoản | Username và hash mật khẩu có salt. |
 | Log dịch vụ | Thời điểm khởi động, dừng dịch vụ, các sự kiện kết nối và kết quả xử lý yêu cầu theo UTC. |
 | `config.txt` | ID client lưu dưới dạng số thập phân. |
 | `index.txt` | Mỗi dòng lưu tên file và đường dẫn tuyệt đối. Cả hai được mã hóa dạng hex và cách nhau bằng tab. |
 
-Client tạo `index.txt` rỗng nếu thiếu ngay khi khởi động. Sau khi đăng nhập,
-client đọc lại và tính hash cho từng file còn truy cập được trong catalog.
-Các trường phiên bản chỉ lưu trong RAM.
+Sau khi đăng nhập, client đăng ký chia sẻ lại các file vẫn đọc được trong
+`index.txt`.
 
 ## Tóm tắt response code
 
@@ -306,7 +284,7 @@ Các trường phiên bản chỉ lưu trong RAM.
 | `200` | Yêu cầu thành công, kể cả khi `SEARCH` không có kết quả, `SHARE` được gửi lại hoặc mục cần `UNSHARE` đã được gỡ. |
 | `400` | Lệnh sai cú pháp, không được hỗ trợ, quá dài hoặc vi phạm quy tắc giao thức, chẳng hạn gửi lại `HELLO` hoặc dùng sai ID. |
 | `401` | Lệnh yêu cầu đăng nhập hoặc thông tin đăng nhập không đúng. |
-| `409` | Username đã được đăng ký, client gửi `REGISTER` hoặc `LOGIN` khi đã đăng nhập, hoặc một phiên khác đang dùng ID đã khai báo khi `LOGIN`, hoặc `READY` sai lần đăng ký. |
+| `409` | Username đã được đăng ký, client gửi `REGISTER` hoặc `LOGIN` khi đã đăng nhập, hoặc một phiên khác đang dùng ID đã khai báo khi `LOGIN`. |
 | `500` | Server gặp lỗi nội bộ khi xử lý tài khoản, `SHARE` hoặc `SEARCH`. |
 | `503` | Server không tạo được phiên điều khiển mới và đóng kết nối. |
 
@@ -317,5 +295,5 @@ Các trường phiên bản chỉ lưu trong RAM.
 | `200` | Peer mở được file chia sẻ và bắt đầu gửi các frame. |
 | `400` | Peer nhận `GET` không hợp lệ, lệnh không được hỗ trợ hoặc dòng yêu cầu quá dài. |
 | `404` | File hiện không được chia sẻ, không còn trên đĩa hoặc không truy cập được. |
-| `409` | Sai ID, sai phiên bản đang chia sẻ hoặc nguồn đã đổi. Tìm lại trước khi tải. |
-| `503` | Peer gặp lỗi tạm thời khi mở file nguồn. |
+| `409` | ID peer khác ID đích trong yêu cầu. |
+| `503` | Lỗi tạm thời khi mở nguồn, đọc thông tin file hoặc tạo theo dõi `inotify`. |
