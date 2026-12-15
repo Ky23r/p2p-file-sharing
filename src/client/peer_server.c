@@ -23,6 +23,7 @@ typedef struct {
 
 struct PeerServer {
     int listener;
+    uint32_t owner;
     int stop[2];
     pthread_mutex_t mutex;
     bool stopping;
@@ -54,50 +55,57 @@ int open_peer_listener(uint16_t port)
     return -1;
 }
 
-static ssize_t read_chunk(int source, unsigned char buffer[FILE_CHUNK_MAX])
+static void send_file(int peer, int source, SharedIndex *index, const SharedFile *entry)
 {
-    ssize_t count;
-    do {
-        count = read(source, buffer, FILE_CHUNK_MAX);
-    } while (count < 0 && errno == EINTR);
-    return count;
-}
-
-static void send_file(int peer, int source)
-{
+    struct stat current;
+    if (fstat(source, &current) != 0) {
+        (void)send_status(peer, STATUS_UNAVAILABLE);
+        return;
+    }
+    if (!file_same_stamp(&entry->stamp, &current)) {
+        shared_index_invalidate(index, entry->name, entry->version.revision, REPORT_SOURCE_CHANGED);
+        (void)send_status(peer, STATUS_CONFLICT);
+        return;
+    }
     if (send_status(peer, STATUS_OK) < 0)
         return;
 
-    /* Read one chunk ahead to mark the last payload using the source's EOF. */
-    unsigned char chunks[2][FILE_CHUNK_MAX];
-    size_t current = 0;
-    ssize_t bytes = read_chunk(source, chunks[current]);
-    if (bytes < 0)
-        return;
-    for (;;) {
-        size_t next = 1 - current;
-        ssize_t following = bytes == 0 ? 0 : read_chunk(source, chunks[next]);
-        if (following < 0)
+    /* The published size bounds reads even if the source grows. Once 200 is
+     * sent an error must terminate the stream without a successful <end>. */
+    uint64_t remaining = entry->version.size;
+    unsigned char chunk[FILE_CHUNK_MAX];
+    do {
+        size_t wanted = remaining < sizeof(chunk) ? (size_t)remaining : sizeof(chunk);
+        ssize_t bytes;
+        do {
+            bytes = read(source, chunk, wanted);
+        } while (bytes < 0 && errno == EINTR);
+        if (bytes < 0)
             return;
-        bool final = following == 0;
+        remaining -= (uint64_t)bytes;
+        if (bytes == 0 || remaining == 0) {
+            if (fstat(source, &current) != 0)
+                return;
+            if (remaining != 0 || !file_same_stamp(&entry->stamp, &current)) {
+                shared_index_invalidate(index, entry->name, entry->version.revision, REPORT_SOURCE_CHANGED);
+                return;
+            }
+        }
         char header[32];
         int length = snprintf(header, sizeof(header), "%s %zd" CRLF,
-                              final ? FILE_END_TAG : FILE_DATA_TAG, bytes);
+                              remaining == 0 ? FILE_END_TAG : FILE_DATA_TAG, bytes);
         if (send_all(peer, header, (size_t)length) < 0 ||
-            send_all(peer, chunks[current], (size_t)bytes) < 0)
+            send_all(peer, chunk, (size_t)bytes) < 0)
             return;
-        if (final)
-            return;
-        current = next;
-        bytes = following;
-    }
+    } while (remaining != 0);
 }
 
 static int source_error_status(int error)
 {
     switch (error) {
-    case ENODATA: /* No active share. */
     case ESTALE:
+        return STATUS_CONFLICT;
+    case ENODATA: /* No active share. */
     case ENOENT:
     case ENOTDIR:
     case ELOOP:
@@ -117,23 +125,34 @@ static void serve_file(int fd, PeerServer *server)
     char *line = NULL;
     size_t capacity = 0, length;
     int received = recv_line_bounded(&reader, &line, &capacity, &length, FILE_PEER_LINE_MAX);
-    char *tokens[2], name[FILE_NAME_CAP];
+    char *tokens[4], name[FILE_NAME_CAP];
+    uint64_t owner, revision;
     const char *command = received == NET_LINE_OK ? protocol_command(line, length) : NULL;
     bool valid = command != NULL && strcmp(command, CMD_GET) == 0 &&
-                 protocol_tokens(line, length, tokens, 2) == 2 &&
-                 protocol_decode_filename(tokens[1], name, sizeof(name));
+                 protocol_tokens(line, length, tokens, 4) == 4 &&
+                 protocol_parse_uint64(tokens[1], UINT32_MAX, &owner) &&
+                 protocol_parse_uint64(tokens[2], UINT64_MAX, &revision) && revision != 0 &&
+                 protocol_decode_filename(tokens[3], name, sizeof(name));
     free(line);
     if (!valid) {
         if (received == NET_LINE_OK || received == NET_LINE_INVALID || received == NET_LINE_TOO_LONG)
             (void)send_status(fd, STATUS_BAD_REQUEST);
         return;
     }
-    int source = shared_index_open(server->index, name);
-    if (source < 0) {
-        (void)send_status(fd, source_error_status(errno));
+    if (owner != server->owner) {
+        (void)send_status(fd, STATUS_CONFLICT);
         return;
     }
-    send_file(fd, source);
+    SharedFile entry;
+    int source = shared_index_open(server->index, name, revision, &entry);
+    if (source < 0) {
+        int status = source_error_status(errno);
+        if (status == STATUS_NOT_FOUND && errno != ENODATA)
+            shared_index_invalidate(server->index, name, revision, REPORT_SOURCE_MISSING);
+        (void)send_status(fd, status);
+        return;
+    }
+    send_file(fd, source, server->index, &entry);
     close(source);
 }
 
@@ -172,13 +191,14 @@ static void *upload_loop(void *argument)
     return NULL;
 }
 
-PeerServer *peer_server_start(int listener, SharedIndex *index)
+PeerServer *peer_server_start(int listener, SharedIndex *index, uint32_t owner)
 {
     PeerServer *server = calloc(1, sizeof(*server));
     if (server == NULL)
         return NULL;
     server->listener = listener;
     server->index = index;
+    server->owner = owner;
     int error = pthread_mutex_init(&server->mutex, NULL);
     if (error != 0) {
         free(server);

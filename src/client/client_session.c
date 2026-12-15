@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -84,6 +85,8 @@ static enum request_result error_response_locked(ClientSession *client, const ch
     bool hello = strcmp(command, CMD_HELLO) == 0;
     switch (status) {
     case STATUS_BAD_REQUEST:
+        if (hello)
+            fputs("HELLO rejected. Check that client and server both use protocol v" PROTOCOL_VERSION ".\n", stderr);
         puts("Invalid request");
         return REQUEST_REJECTED;
     case STATUS_UNAUTHORIZED:
@@ -93,6 +96,10 @@ static enum request_result error_response_locked(ClientSession *client, const ch
         }
         break;
     case STATUS_CONFLICT:
+        if (strcmp(command, CMD_READY) == 0) {
+            fputs("Share revision rejected. Retry share.\n", stderr);
+            return REQUEST_REJECTED;
+        }
         if (account) {
             if (!registering && !client->logged_in) {
                 printf("Client ID %" PRIu32 " is already in use. Retry later or use a different --config file.\n",
@@ -141,7 +148,37 @@ static enum request_result exchange_locked(ClientSession *client, const char *co
     return status == STATUS_OK ? REQUEST_OK : error_response_locked(client, command, status);
 }
 
-static enum request_result publish_locked(ClientSession *client, const SharedFile *entry)
+static enum request_result announce_locked(ClientSession *client, SharedFile *entry, const char *token)
+{
+    char request[FILE_NAME_TOKEN_CAP + SHA256_HEX_LENGTH + 64];
+    snprintf(request, sizeof(request), CMD_SHARE " %" PRIu32 " %s %" PRIu64 " %s" CRLF,
+             client->id, token, entry->version.size, entry->version.sha256);
+    size_t length;
+    if (!request_locked(client, request, &length))
+        return REQUEST_FAILED;
+    if (length == 3)
+        return error_response_locked(client, CMD_SHARE, protocol_status(client->response, length));
+    char *fields[2];
+    if (protocol_tokens(client->response, length, fields, 2) != 2 ||
+        protocol_status(fields[0], strlen(fields[0])) != STATUS_OK ||
+        !protocol_parse_uint64(fields[1], UINT64_MAX, &entry->version.revision) ||
+        entry->version.revision == 0)
+        return fail_locked(client);
+
+    /* A search must never discover a revision before GET can serve it. */
+    shared_index_publish(client->index, entry);
+    snprintf(request, sizeof(request), CMD_READY " %s %" PRIu64 CRLF, token, entry->version.revision);
+    enum request_result result = exchange_locked(client, CMD_READY, request);
+    if (result == REQUEST_OK)
+        puts("Shared");
+    else
+        shared_index_invalidate(client->index, entry->name, entry->version.revision, REPORT_NONE);
+    return result;
+}
+
+/* Only the CLI changes catalog membership. Keep disk reads outside the
+ * control lock so disconnect and source invalidations remain observable. */
+static enum request_result publish(ClientSession *client, SharedFile *entry)
 {
     char token[FILE_NAME_TOKEN_CAP];
     if (!protocol_encode_filename(entry->name, token, sizeof(token))) {
@@ -149,40 +186,79 @@ static enum request_result publish_locked(ClientSession *client, const SharedFil
         return REQUEST_REJECTED;
     }
     int source = shared_file_open(entry->path);
-    if (source < 0) {
-        fprintf(stderr, "Cannot share %s: %s.\n", entry->name, strerror(errno));
+    int inspected = source < 0 ? -1 : file_inspect(source, &entry->version, &entry->stamp, client->signals);
+    int error = errno;
+    if (source >= 0)
+        close(source);
+    if (inspected != 0) {
+        if (error == ECANCELED)
+            return REQUEST_FAILED;
+        fprintf(stderr, "Cannot share %s: %s.\n", entry->name, strerror(error));
         return REQUEST_REJECTED;
     }
-    close(source);
-    char request[FILE_NAME_TOKEN_CAP + 32];
-    snprintf(request, sizeof(request), CMD_SHARE " %" PRIu32 " %s" CRLF, client->id, token);
-    enum request_result result = exchange_locked(client, CMD_SHARE, request);
-    if (result == REQUEST_OK) {
-        shared_index_mark(client->index, entry->name, true);
-        puts("Shared");
-    }
+    pthread_mutex_lock(&client->mutex);
+    enum request_result result = client->logged_in ? announce_locked(client, entry, token) : REQUEST_FAILED;
+    pthread_mutex_unlock(&client->mutex);
     return result;
 }
 
-static enum request_result republish_locked(ClientSession *client)
+static enum request_result republish(ClientSession *client)
 {
     SharedFile entry;
     for (size_t i = 0; shared_index_get(client->index, i, &entry); ++i)
-        if (publish_locked(client, &entry) == REQUEST_FAILED)
+        if (client->failed || publish(client, &entry) == REQUEST_FAILED)
             return REQUEST_FAILED;
     return REQUEST_OK;
+}
+
+static void report_locked(ClientSession *client, uint32_t owner, uint64_t revision,
+                          const char *name, enum report_reason reason)
+{
+    char token[FILE_NAME_TOKEN_CAP], request[FILE_NAME_TOKEN_CAP + 64];
+    if (!client->logged_in || client->stopping || client_signals_number(client->signals) != 0 ||
+        !protocol_encode_filename(name, token, sizeof(token)))
+        return;
+    snprintf(request, sizeof(request), CMD_REPORT " %" PRIu32 " %" PRIu64 " %s %s" CRLF,
+             owner, revision, token, protocol_reason_name(reason));
+    size_t length;
+    if (request_locked(client, request, &length) && protocol_status(client->response, length) != STATUS_OK)
+        fail_locked(client);
 }
 
 static void *monitor_control(void *argument)
 {
     ClientSession *client = argument;
-    struct pollfd control = {client->server.fd, POLLRDHUP, 0};
-    while (poll(&control, 1, -1) < 0 && errno == EINTR)
-        continue;
-    pthread_mutex_lock(&client->mutex);
-    if (!client->stopping && !client->failed)
-        fail_locked(client);
-    pthread_mutex_unlock(&client->mutex);
+    struct pollfd events[] = {
+        {client->server.fd, POLLRDHUP, 0}, {shared_index_change_fd(client->index), POLLIN, 0}
+    };
+    while (!client->stopping && !client->failed) {
+        int ready = poll(events, 2, -1);
+        if (ready < 0 && errno == EINTR)
+            continue;
+        eventfd_t changes;
+        if (ready < 0 || events[0].revents != 0 || !(events[1].revents & POLLIN)) {
+            pthread_mutex_lock(&client->mutex);
+            if (!client->stopping && !client->failed)
+                fail_locked(client);
+            pthread_mutex_unlock(&client->mutex);
+            break;
+        }
+        if (eventfd_read(events[1].fd, &changes) < 0)
+            continue;
+        /* Upload workers never wait on the control socket. A new notification
+         * racing the final scan stays readable for the next poll. */
+        for (;;) {
+            SharedFile entry;
+            pthread_mutex_lock(&client->mutex);
+            bool pending = !client->stopping && client->logged_in &&
+                           shared_index_next_failure(client->index, &entry);
+            if (pending)
+                report_locked(client, client->id, entry.version.revision, entry.name, entry.invalidation);
+            pthread_mutex_unlock(&client->mutex);
+            if (!pending)
+                break;
+        }
+    }
     return NULL;
 }
 
@@ -209,7 +285,7 @@ ClientSession *client_session_start(int fd, uint32_t id, uint16_t port,
         goto destroy_mutex;
     }
     char request[64];
-    snprintf(request, sizeof(request), CMD_HELLO " %" PRIu32 " %u" CRLF, id, (unsigned)port);
+    snprintf(request, sizeof(request), CMD_HELLO " %" PRIu32 " %u " PROTOCOL_VERSION CRLF, id, (unsigned)port);
     if (exchange_locked(client, CMD_HELLO, request) != REQUEST_OK) {
         error = EPROTO;
         goto close_failure;
@@ -281,11 +357,10 @@ enum request_result client_account(ClientSession *client, char *request, size_t 
         if (!registering) {
             client->logged_in = true;
             shared_index_set_online(client->index, true);
-            result = republish_locked(client);
         }
     }
     pthread_mutex_unlock(&client->mutex);
-    return result;
+    return result == REQUEST_OK && !registering ? republish(client) : result;
 }
 
 enum request_result client_logout(ClientSession *client)
@@ -303,18 +378,19 @@ enum request_result client_logout(ClientSession *client)
 enum request_result client_share(ClientSession *client, const char *path)
 {
     SharedFile entry;
-    pthread_mutex_lock(&client->mutex);
-    enum request_result result = REQUEST_REJECTED;
     if (path == NULL || shared_index_add(client->index, path, &entry) != 0) {
         fprintf(stderr, "Cannot share file: %s.\n", path == NULL ? "missing path" : strerror(errno));
-    } else if (client->logged_in) {
-        result = publish_locked(client, &entry);
-    } else {
-        printf("Saved %s\n", entry.name);
-        result = REQUEST_OK;
+        return REQUEST_REJECTED;
     }
+    pthread_mutex_lock(&client->mutex);
+    bool online = client->logged_in;
     pthread_mutex_unlock(&client->mutex);
-    return result;
+    if (client->failed)
+        return REQUEST_FAILED;
+    if (online)
+        return publish(client, &entry);
+    printf("Saved %s\n", entry.name);
+    return REQUEST_OK;
 }
 
 enum request_result client_unshare(ClientSession *client, const char *name)
@@ -324,13 +400,12 @@ enum request_result client_unshare(ClientSession *client, const char *name)
         fputs("Invalid shared filename.\n", stderr);
         return REQUEST_REJECTED;
     }
-    pthread_mutex_lock(&client->mutex);
-    enum request_result result = REQUEST_REJECTED;
     if (shared_index_remove(client->index, name) != 0) {
         fprintf(stderr, "Cannot save share removal: %s.\n", strerror(errno));
-        goto unlock;
+        return REQUEST_REJECTED;
     }
-    result = REQUEST_OK;
+    pthread_mutex_lock(&client->mutex);
+    enum request_result result = client->failed ? REQUEST_FAILED : REQUEST_OK;
     if (client->logged_in) {
         char request[FILE_NAME_TOKEN_CAP + sizeof(CMD_UNSHARE " " CRLF)];
         snprintf(request, sizeof(request), CMD_UNSHARE " %s" CRLF, token);
@@ -340,7 +415,6 @@ enum request_result client_unshare(ClientSession *client, const char *name)
     }
     if (result == REQUEST_OK)
         puts("Unshared");
-unlock:
     pthread_mutex_unlock(&client->mutex);
     return result;
 }
@@ -354,17 +428,22 @@ void client_shares(ClientSession *client)
 
 static bool parse_result(char *line, size_t length, FileSearchResult *result)
 {
-    char *tokens[3];
+    char *tokens[6];
     uint64_t id, port;
     struct in_addr address;
-    if (protocol_tokens(line, length, tokens, 3) != 3 ||
+    if (protocol_tokens(line, length, tokens, 6) != 6 ||
         !protocol_parse_uint64(tokens[0], UINT32_MAX, &id) ||
         inet_pton(AF_INET, tokens[1], &address) != 1 ||
-        !protocol_parse_uint64(tokens[2], UINT16_MAX, &port) || port == 0)
+        !protocol_parse_uint64(tokens[2], UINT16_MAX, &port) || port == 0 ||
+        !protocol_parse_uint64(tokens[3], UINT64_MAX, &result->version.revision) ||
+        result->version.revision == 0 ||
+        !protocol_parse_uint64(tokens[4], UINT64_MAX, &result->version.size) ||
+        !protocol_valid_sha256(tokens[5]))
         return false;
     result->client_id = (uint32_t)id;
     result->port = (uint16_t)port;
     strcpy(result->ip, tokens[1]);
+    strcpy(result->version.sha256, tokens[5]);
     return true;
 }
 
@@ -450,7 +529,19 @@ enum request_result client_download(ClientSession *client, const char *number)
         [DOWNLOAD_CONNECT_FAILED] = "could not connect",
         [DOWNLOAD_TIMEOUT] = "timed out",
         [DOWNLOAD_TRANSFER_FAILED] = "transfer failed",
-        [DOWNLOAD_NOT_FOUND] = "file unavailable"
+        [DOWNLOAD_NOT_FOUND] = "file unavailable",
+        [DOWNLOAD_STALE] = "stale search result",
+        [DOWNLOAD_INTEGRITY] = "integrity check failed",
+        [DOWNLOAD_UNAVAILABLE] = "transfer failed"
+    };
+    static const enum report_reason reasons[] = {
+        [DOWNLOAD_NOT_FOUND] = REPORT_NOT_FOUND,
+        [DOWNLOAD_STALE] = REPORT_STALE,
+        [DOWNLOAD_CONNECT_FAILED] = REPORT_CONNECT,
+        [DOWNLOAD_TIMEOUT] = REPORT_TIMEOUT,
+        [DOWNLOAD_TRANSFER_FAILED] = REPORT_TRANSFER,
+        [DOWNLOAD_INTEGRITY] = REPORT_INTEGRITY,
+        [DOWNLOAD_UNAVAILABLE] = REPORT_UNAVAILABLE
     };
     pthread_mutex_lock(&client->mutex);
     uint64_t selection;
@@ -472,5 +563,10 @@ enum request_result client_download(ClientSession *client, const char *number)
     if (outcome == DOWNLOAD_CANCELLED)
         return REQUEST_FAILED;
     fprintf(stderr, "Download %s: %s (%s).\n", name, errors[outcome], strerror(errno));
-    return REQUEST_REJECTED;
+    if (reasons[outcome] != REPORT_NONE) {
+        pthread_mutex_lock(&client->mutex);
+        report_locked(client, entry.client_id, entry.version.revision, name, reasons[outcome]);
+        pthread_mutex_unlock(&client->mutex);
+    }
+    return client->failed ? REQUEST_FAILED : REQUEST_REJECTED;
 }

@@ -7,6 +7,9 @@ typedef struct {
     char name[FILE_NAME_CAP];
     char path[FILE_PATH_CAP];
     bool announced;
+    file_version version;
+    struct stat stamp;
+    enum report_reason invalidation;
 } SharedFile;
 
 typedef struct SharedIndex SharedIndex;
@@ -16,7 +19,7 @@ typedef struct SharedIndex SharedIndex;
  * pointers are non-NULL unless stated. Stop all users before destroy.
  */
 
-/* Load or create an empty in-memory catalog, copying path and holding an
+/* Load or reserve an empty catalog on disk, copying path and holding an
  * exclusive .lock until destroy. Returns owned state or NULL/errno. Invalid
  * existing catalog contents are never rewritten during load.
  */
@@ -36,16 +39,21 @@ int shared_index_remove(SharedIndex *index, const char *name);
 bool shared_index_get(SharedIndex *index, size_t position, SharedFile *entry);
 /* Going offline revokes all announcements. Going online alone activates none. */
 void shared_index_set_online(SharedIndex *index, bool online);
-/* Update a known entry's announcement after the server acknowledges it. */
-void shared_index_mark(SharedIndex *index, const char *name, bool announced);
+/* Activate the assigned revision before READY. Revoke only that revision,
+ * optionally queuing one source report for the control monitor. */
+void shared_index_publish(SharedIndex *index, const SharedFile *entry);
+void shared_index_invalidate(SharedIndex *index, const char *name, uint64_t revision,
+                             enum report_reason reason);
+int shared_index_change_fd(SharedIndex *index);
+bool shared_index_next_failure(SharedIndex *index, SharedFile *entry);
 /* Open a regular source without following its final symlink. Returns a
  * caller-owned fd or -1/errno.
  */
 int shared_file_open(const char *path);
 /* Require online/announced state. Authorization and opening are atomic with
  * logout/unshare; fd remains usable afterward. Returns caller-owned fd or
- * -1/errno (ENODATA for an inactive share, or the source open error).
+ * -1/errno (ENODATA for an inactive share, ESTALE for a different revision).
  */
-int shared_index_open(SharedIndex *index, const char *name);
+int shared_index_open(SharedIndex *index, const char *name, uint64_t revision, SharedFile *entry);
 
 #endif

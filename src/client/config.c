@@ -92,7 +92,8 @@ static int create_id(const char *path, uint32_t *id)
             else
                 error = errno;
         }
-        unlink(temporary);
+        if (unlink(temporary) != 0 && errno != ENOENT)
+            perror("Removing temporary client ID");
     }
     free(temporary);
     if (error != 0) {

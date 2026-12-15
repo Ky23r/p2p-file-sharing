@@ -193,22 +193,23 @@ class ServerTests(unittest.TestCase):
     def test_fragmentation_and_pipelining(self):
         server = self.start()
         with server.connect() as client:
-            wire = ("HELLO 4294967295 65535\r\nREGISTER alice %s\r\nLOGIN alice %s\r\nLOGOUT\r\n" %
+            wire = ("HELLO 4294967295 65535 2\r\nREGISTER alice %s\r\nLOGIN alice %s\r\nLOGOUT\r\n" %
                     (PASSWORD, PASSWORD)).encode()
             for fragment in (wire[:2], wire[2:11], wire[11:23], wire[23:]):
                 client.socket.sendall(fragment)
                 time.sleep(0.01)
             self.assertEqual([client.line() for _ in range(4)],
                              [b"200", b"200", b"200", b"200"])
-            self.assertEqual(client.command("HELLO 1 1"), b"400")
+            self.assertEqual(client.command("HELLO 1 1 2"), b"400")
 
     def test_malformed_requests_and_recovery(self):
         server = self.start()
         with server.connect() as client:
-            invalid_commands = [b"", b" LOGOUT", b"HELLO\t1 2", b"LOGOUT\r",
+            invalid_commands = [b"", b" LOGOUT", b"HELLO\t1 2 2", b"LOGOUT\r",
                                 b"LOGOUT\x00", b"\xff", b"\x01", b"GET file.bin"]
             invalid_arguments = [b"LOGOUT ", b"LOGOUT x", b"HELLO", b"HELLO 1",
-                                 b"HELLO 1 2 3", b"HELLO  1 2", b"REGISTER", b"LOGIN alice",
+                                 b"HELLO 1 2", b"HELLO 1 2 1", b"HELLO 1 2 3", b"HELLO 1 2 2 extra",
+                                 b"HELLO  1 2 2", b"REGISTER", b"LOGIN alice",
                                  b"REGISTER bad-name password", b"LOGIN alice short",
                                  b"LOGIN alice pass word"]
             for request in invalid_commands:
@@ -217,7 +218,7 @@ class ServerTests(unittest.TestCase):
             for request in invalid_arguments:
                 with self.subTest(request=request):
                     self.assertEqual(client.command(request), b"400")
-            self.assertEqual(client.command("hElLo 1 9001"), b"200")
+            self.assertEqual(client.command("hElLo 1 9001 2"), b"200")
             self.assertEqual(client.command(f"rEgIsTeR Alice {PASSWORD}"), b"200")
             self.assertEqual(client.command(f"login alice {PASSWORD}"), b"401")
             self.assertEqual(client.command(f"lOgIn Alice {PASSWORD}"), b"200")
@@ -242,7 +243,23 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(client.line(), b"400")
             self.assertEqual(client.line(), b"")
         with server.connect() as client:
-            self.assertEqual(client.command("HELLO 1 9001"), b"200")
+            self.assertEqual(client.command("HELLO 1 9001 2"), b"200")
+
+    def test_overlong_request_logs_one_sanitized_rejection(self):
+        server = self.start()
+        marker = b"PrivateInputMarker"
+        with server.connect() as client:
+            client.socket.sendall(marker.ljust(65537, b"x"))
+            self.assertEqual(client.line(), b"400")
+            self.assertEqual(client.line(), b"")
+        server.stop()
+        log = server.accounts.with_suffix(".db.log").read_bytes()
+        self.assertNotIn(marker, log)
+        requests = [line for line in log.splitlines() if b" REQUEST " in line]
+        self.assertEqual(len(requests), 1)
+        self.assertIn(b"result=400", requests[0])
+        self.assertIn(b"reason=LINE_TOO_LONG", requests[0])
+        self.assertLess(log.index(b" REQUEST "), log.index(b" DISCONNECT "))
 
     def test_incomplete_eof_is_discarded(self):
         server = self.start()
@@ -257,7 +274,7 @@ class ServerTests(unittest.TestCase):
         server = self.start()
         with server.connect() as client:
             self.register(client)
-            self.assertEqual(client.command("HELLO 1 1000"), b"200")
+            self.assertEqual(client.command("HELLO 1 1000 2"), b"200")
             self.assertEqual(client.command("REGISTER alice " + PASSWORD), b"409")
             self.assertEqual(client.command("LOGIN alice Incorrect!42"), b"401")
             self.assertEqual(client.command("LOGIN nobody " + PASSWORD), b"401")
@@ -265,7 +282,7 @@ class ServerTests(unittest.TestCase):
             self.login(client)
             self.assertEqual(client.command("LOGIN alice " + PASSWORD), b"409")
             self.assertEqual(client.command("REGISTER other " + PASSWORD), b"409")
-            self.assertEqual(client.command("HELLO 1 1000"), b"400")
+            self.assertEqual(client.command("HELLO 1 1000 2"), b"400")
             self.assertEqual(client.command("LOGOUT"), b"200")
             self.assertEqual(client.command("LOGOUT"), b"401")
             self.login(client)
@@ -279,7 +296,7 @@ class ServerTests(unittest.TestCase):
         server.stop()
         restarted = self.start()
         with restarted.connect() as client:
-            self.assertEqual(client.command("HELLO 1 9001"), b"200")
+            self.assertEqual(client.command("HELLO 1 9001 2"), b"200")
             self.login(client, username, password)
         log = restarted.accounts.with_suffix(".db.log").read_text()
         self.assertIn("command=LOGIN result=200 username=" + username + "\n", log)
@@ -289,20 +306,20 @@ class ServerTests(unittest.TestCase):
         server = self.start()
         for client_id, port in (("0", "1"), ("4294967295", "65535"), ("0001", "00080")):
             with server.connect() as client:
-                self.assertEqual(client.command("HELLO %s %s" % (client_id, port)), b"200")
+                self.assertEqual(client.command("HELLO %s %s 2" % (client_id, port)), b"200")
         with server.connect() as client:
             for client_id in ("-1", "+1", "4294967296", "9" * 100, "1x", "0x10", "1.0"):
-                self.assertEqual(client.command("HELLO %s 80" % client_id), b"400")
+                self.assertEqual(client.command("HELLO %s 80 2" % client_id), b"400")
             for port in ("0", "65536", "-1", "+80", "1x", "9" * 100):
-                self.assertEqual(client.command("HELLO 1 %s" % port), b"400")
-            self.assertEqual(client.command("HELLO 1 80"), b"200")
+                self.assertEqual(client.command("HELLO 1 %s 2" % port), b"400")
+            self.assertEqual(client.command("HELLO 1 80 2"), b"200")
 
     def test_duplicate_ids_and_logout_release(self):
         server = self.start()
         with server.connect() as first, server.connect() as second:
             self.register(first)
-            self.assertEqual(first.command("HELLO 10 1"), b"200")
-            self.assertEqual(second.command("HELLO 10 2"), b"200")
+            self.assertEqual(first.command("HELLO 10 1 2"), b"200")
+            self.assertEqual(second.command("HELLO 10 2 2"), b"200")
             self.login(first)
             self.assertEqual(second.command("LOGIN alice WrongPass!"), b"401")
             self.assertEqual(second.command("LOGIN alice " + PASSWORD), b"409")
@@ -316,11 +333,11 @@ class ServerTests(unittest.TestCase):
         server = self.start()
         with server.connect() as first:
             self.register(first)
-            self.assertEqual(first.command("HELLO 99 99"), b"200")
+            self.assertEqual(first.command("HELLO 99 99 2"), b"200")
             self.login(first)
             first.socket.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         with server.connect() as second:
-            self.assertEqual(second.command("HELLO 99 100"), b"200")
+            self.assertEqual(second.command("HELLO 99 100 2"), b"200")
             def claimed():
                 response = second.command("LOGIN alice " + PASSWORD)
                 self.assertIn(response, (b"200", b"409"))
@@ -348,7 +365,7 @@ class ServerTests(unittest.TestCase):
                 barrier.wait(timeout=10)
                 username = "user_%d" % index
                 self.register(client, username)
-                self.assertEqual(client.command("HELLO %d %d" % (index, index + 1)), b"200")
+                self.assertEqual(client.command("HELLO %d %d 2" % (index, index + 1)), b"200")
                 self.login(client, username)
                 barrier.wait(timeout=15)
                 if index % 2 == 0:
@@ -366,7 +383,7 @@ class ServerTests(unittest.TestCase):
         clients = [server.connect() for _ in range(6)]
         for client in clients:
             self.addCleanup(client.close)
-            self.assertEqual(client.command("HELLO 12345 80"), b"200")
+            self.assertEqual(client.command("HELLO 12345 80 2"), b"200")
         barrier = threading.Barrier(len(clients))
         def claim(client):
             barrier.wait(timeout=10)
@@ -401,7 +418,7 @@ class ServerTests(unittest.TestCase):
         restarted = self.start(port=port)
         self.assertEqual(stat.S_IMODE(restarted.accounts.stat().st_mode), 0o600)
         with restarted.connect() as client:
-            self.assertEqual(client.command("HELLO 0 1"), b"200")
+            self.assertEqual(client.command("HELLO 0 1 2"), b"200")
             self.login(client, "alice")
             self.assertEqual(client.command("LOGOUT"), b"200")
             self.login(client, "bobby")
@@ -477,15 +494,25 @@ class ServerTests(unittest.TestCase):
         fd_path = Path("/proc/%d/fd" % server.process.pid)
         task_path = Path("/proc/%d/task" % server.process.pid)
         initial_fds = len(list(fd_path.iterdir()))
-        initial_threads = len(list(task_path.iterdir()))
-        for index in range(160):
-            with server.connect() as client:
-                if index % 3:
-                    self.assertEqual(client.command("NOPE"), b"400")
-                else:
-                    client.socket.sendall(b"incomplete")
-        eventually(lambda: len(list(fd_path.iterdir())) == initial_fds and
-                   len(list(task_path.iterdir())) == initial_threads)
+        # TSan starts a persistent helper on the first pthread_create. The
+        # connected probe has exactly one live worker in addition to that baseline.
+        with server.connect() as probe:
+            self.assertEqual(probe.command("LOGOUT"), b"401")
+            baseline_threads = len(list(task_path.iterdir())) - 1
+
+        def fully_reclaimed():
+            return (len(list(fd_path.iterdir())) == initial_fds and
+                    len(list(task_path.iterdir())) == baseline_threads)
+
+        eventually(fully_reclaimed)
+        for _ in range(2):
+            for index in range(160):
+                with server.connect() as client:
+                    if index % 3:
+                        self.assertEqual(client.command("NOPE"), b"400")
+                    else:
+                        client.socket.sendall(b"incomplete")
+            eventually(fully_reclaimed)
 
     def test_random_malformed_input_stability(self):
         server = self.start()
@@ -495,7 +522,7 @@ class ServerTests(unittest.TestCase):
                 data = b"?" + bytes(generator.choice([c for c in range(256) if c != 10])
                                      for _ in range(generator.randrange(150)))
                 self.assertEqual(client.command(data), b"400")
-            self.assertEqual(client.command("HELLO 0 1"), b"200")
+            self.assertEqual(client.command("HELLO 0 1 2"), b"200")
 
     def test_graceful_shutdown_with_idle_and_partial_clients(self):
         for signum in (signal.SIGINT, signal.SIGTERM):
@@ -538,7 +565,7 @@ class ServerTests(unittest.TestCase):
             self.assertTrue(not raw or raw.endswith(b"\n"))
             restarted = self.start()
             with restarted.connect() as client:
-                self.assertEqual(client.command("HELLO 1 9001"), b"200")
+                self.assertEqual(client.command("HELLO 1 9001 2"), b"200")
                 for record in raw.splitlines():
                     username = record.split(b":", 1)[0].decode()
                     self.login(client, username)
@@ -577,7 +604,7 @@ class ClientCoreTests(unittest.TestCase):
         self.assertRegex(saved, r"^[0-9]{1,10}\n\Z")
 
         with self.server.connect() as peer:
-            self.assertEqual(peer.command(f"HELLO {saved.strip()} 12345"), b"200")
+            self.assertEqual(peer.command(f"HELLO {saved.strip()} 12345 2"), b"200")
             self.assertEqual(peer.command(f"LOGIN alice {PASSWORD}"), b"200")
             second = self.run_client(f"login alice\n{PASSWORD}\nlogout\nquit\n")
         self.assertEqual(second.returncode, 0, second.stderr)
@@ -611,7 +638,7 @@ class ClientCoreTests(unittest.TestCase):
             connection, _ = listener.accept()
             with connection, connection.makefile("rb") as requests:
                 connection.settimeout(5)
-                self.assertEqual(requests.readline(), f"HELLO 4294967295 {peer_port}\r\n".encode())
+                self.assertEqual(requests.readline(), f"HELLO 4294967295 {peer_port} 2\r\n".encode())
                 with socket.create_connection(("127.0.0.1", peer_port), timeout=5):
                     pass
                 connection.sendall(b"200\x00ignored\r\n")

@@ -7,12 +7,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 struct SharedIndex {
     pthread_mutex_t mutex;
+    pthread_mutex_t writer;
+    int changes;
+    struct stat catalog;
     char *path;
     int lock_fd;
     size_t count;
@@ -61,8 +65,10 @@ int shared_file_open(const char *path)
     return -1;
 }
 
-/* index mutex held; skip selects the entry removed by this transaction. */
-static int save_index(SharedIndex *index, size_t skip)
+/* Only writers can resize the array or change names/paths. Holding writer
+ * alone keeps these stable while readers and revocations run during fsync.
+ * On addition the extra slot has been initialized but is not visible yet. */
+static int save_index(SharedIndex *index, size_t count, size_t skip)
 {
     size_t capacity = strlen(index->path) + sizeof(".tmp.XXXXXX");
     char *temporary = malloc(capacity);
@@ -77,7 +83,7 @@ static int save_index(SharedIndex *index, size_t skip)
         if (fd >= 0)
             close(fd);
     } else {
-        for (size_t i = 0; i < index->count && error == 0; ++i) {
+        for (size_t i = 0; i < count && error == 0; ++i) {
             if (i == skip)
                 continue;
             char name[FILE_NAME_HEX_CAP], path[FILE_PATH_CAP * 2];
@@ -86,15 +92,24 @@ static int save_index(SharedIndex *index, size_t skip)
             if (fprintf(file, "%s\t%s\n", name, path) < 0)
                 error = errno;
         }
-        if (error == 0 && (fflush(file) != 0 || fsync(fd) != 0))
+        struct stat replacement, current;
+        if (error == 0 && (fflush(file) != 0 || fsync(fd) != 0 || fstat(fd, &replacement) != 0))
             error = errno;
         if (fclose(file) != 0 && error == 0)
             error = errno;
-        if (error == 0 && rename(temporary, index->path) != 0)
-            error = errno;
+        if (error == 0) {
+            if (lstat(index->path, &current) != 0)
+                error = errno;
+            else if (current.st_dev != index->catalog.st_dev || current.st_ino != index->catalog.st_ino)
+                error = ESTALE;
+            else if (rename(temporary, index->path) != 0)
+                error = errno;
+            else
+                index->catalog = replacement;
+        }
     }
-    if (fd >= 0 && error != 0)
-        unlink(temporary);
+    if (fd >= 0 && error != 0 && unlink(temporary) != 0 && errno != ENOENT)
+        perror("Removing temporary catalog");
     free(temporary);
     if (error != 0) {
         errno = error;
@@ -115,9 +130,10 @@ static bool valid_path(const char *path)
 
 static int read_index(SharedIndex *index)
 {
-    int fd = open(index->path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    /* Reserve even an empty catalog before downloads can claim its pathname. */
+    int fd = open(index->path, O_RDONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
     if (fd < 0)
-        return errno == ENOENT ? 0 : -1;
+        return -1;
     struct stat info;
     if (fstat(fd, &info) != 0) {
         int error = errno;
@@ -130,6 +146,7 @@ static int read_index(SharedIndex *index)
         errno = EINVAL;
         return -1;
     }
+    index->catalog = info;
     FILE *file = fdopen(fd, "r");
     if (file == NULL) {
         int error = errno;
@@ -183,7 +200,17 @@ SharedIndex *shared_index_load(const char *path)
         errno = error;
         return NULL;
     }
+    error = pthread_mutex_init(&index->writer, NULL);
+    if (error != 0) {
+        pthread_mutex_destroy(&index->mutex);
+        free(index);
+        errno = error;
+        return NULL;
+    }
     index->lock_fd = -1;
+    index->changes = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (index->changes < 0)
+        goto fail;
     index->path = strdup(path);
     char *lock_path = malloc(strlen(path) + sizeof(".lock"));
     if (index->path == NULL || lock_path == NULL) {
@@ -216,6 +243,9 @@ void shared_index_destroy(SharedIndex *index)
         return;
     if (index->lock_fd >= 0)
         close(index->lock_fd);
+    if (index->changes >= 0)
+        close(index->changes);
+    pthread_mutex_destroy(&index->writer);
     pthread_mutex_destroy(&index->mutex);
     free(index->path);
     free(index->entries);
@@ -244,6 +274,7 @@ int shared_index_add(SharedIndex *index, const char *path, SharedFile *entry)
         return -1;
     }
     close(fd);
+    pthread_mutex_lock(&index->writer);
     pthread_mutex_lock(&index->mutex);
     size_t position = find_entry(index, basename);
     int result = 0;
@@ -255,29 +286,34 @@ int shared_index_add(SharedIndex *index, const char *path, SharedFile *entry)
     } else if (reserve_entry(index) != 0) {
         result = -1;
     } else {
-        SharedFile *added = &index->entries[index->count++];
+        SharedFile *added = &index->entries[position];
         *added = (SharedFile){0};
         strcpy(added->name, basename);
         strcpy(added->path, canonical);
-        if (save_index(index, SIZE_MAX) != 0) {
-            index->count--;
-            result = -1;
-        }
+        pthread_mutex_unlock(&index->mutex);
+        result = save_index(index, position + 1, SIZE_MAX);
+        pthread_mutex_lock(&index->mutex);
+        if (result == 0)
+            index->count++;
     }
     if (result == 0)
         *entry = index->entries[position];
     pthread_mutex_unlock(&index->mutex);
+    pthread_mutex_unlock(&index->writer);
     free(canonical);
     return result;
 }
 
 int shared_index_remove(SharedIndex *index, const char *name)
 {
+    pthread_mutex_lock(&index->writer);
     pthread_mutex_lock(&index->mutex);
     size_t position = find_entry(index, name);
     int result = 0;
     if (position < index->count) {
-        result = save_index(index, position);
+        pthread_mutex_unlock(&index->mutex);
+        result = save_index(index, index->count, position);
+        pthread_mutex_lock(&index->mutex);
         if (result == 0) {
             memmove(index->entries + position, index->entries + position + 1,
                     (index->count - position - 1) * sizeof(SharedFile));
@@ -285,6 +321,7 @@ int shared_index_remove(SharedIndex *index, const char *name)
         }
     }
     pthread_mutex_unlock(&index->mutex);
+    pthread_mutex_unlock(&index->writer);
     return result;
 }
 
@@ -302,29 +339,84 @@ void shared_index_set_online(SharedIndex *index, bool online)
 {
     pthread_mutex_lock(&index->mutex);
     index->online = online;
-    if (!online)
-        for (size_t i = 0; i < index->count; ++i)
+    if (!online) {
+        for (size_t i = 0; i < index->count; ++i) {
             index->entries[i].announced = false;
+            index->entries[i].invalidation = REPORT_NONE;
+        }
+    }
     pthread_mutex_unlock(&index->mutex);
 }
 
-void shared_index_mark(SharedIndex *index, const char *name, bool announced)
+void shared_index_publish(SharedIndex *index, const SharedFile *entry)
+{
+    pthread_mutex_lock(&index->mutex);
+    size_t position = find_entry(index, entry->name);
+    if (index->online && position < index->count) {
+        SharedFile *file = &index->entries[position];
+        file->version = entry->version;
+        file->stamp = entry->stamp;
+        file->announced = true;
+        file->invalidation = REPORT_NONE;
+    }
+    pthread_mutex_unlock(&index->mutex);
+}
+
+void shared_index_invalidate(SharedIndex *index, const char *name, uint64_t revision,
+                             enum report_reason reason)
 {
     pthread_mutex_lock(&index->mutex);
     size_t position = find_entry(index, name);
-    if (position < index->count)
-        index->entries[position].announced = announced;
+    if (position < index->count) {
+        SharedFile *file = &index->entries[position];
+        if (file->announced && file->version.revision == revision) {
+            file->announced = false;
+            file->invalidation = reason;
+            if (reason != REPORT_NONE) {
+                /* Notifications coalesce. The pending reasons live in the index. */
+                while (eventfd_write(index->changes, 1) < 0 && errno == EINTR)
+                    continue;
+            }
+        }
+    }
     pthread_mutex_unlock(&index->mutex);
 }
 
-int shared_index_open(SharedIndex *index, const char *name)
+int shared_index_change_fd(SharedIndex *index)
+{
+    return index->changes;
+}
+
+bool shared_index_next_failure(SharedIndex *index, SharedFile *entry)
+{
+    pthread_mutex_lock(&index->mutex);
+    bool found = false;
+    for (size_t i = 0; i < index->count; ++i) {
+        if (index->entries[i].invalidation != REPORT_NONE) {
+            *entry = index->entries[i];
+            index->entries[i].invalidation = REPORT_NONE;
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&index->mutex);
+    return found;
+}
+
+int shared_index_open(SharedIndex *index, const char *name, uint64_t revision, SharedFile *entry)
 {
     pthread_mutex_lock(&index->mutex);
     size_t position = find_entry(index, name);
     int fd = -1;
     errno = ENODATA;
-    if (index->online && position < index->count && index->entries[position].announced)
-        fd = shared_file_open(index->entries[position].path);
+    if (index->online && position < index->count && index->entries[position].announced) {
+        if (index->entries[position].version.revision != revision) {
+            errno = ESTALE;
+        } else {
+            *entry = index->entries[position];
+            fd = shared_file_open(entry->path);
+        }
+    }
     pthread_mutex_unlock(&index->mutex);
     return fd;
 }

@@ -13,7 +13,7 @@ import threading
 import time
 import unittest
 
-from control_fixture import ControlFixture
+from control_fixture import ControlFixture, search_row
 from test_client import BINARY, free_port
 
 
@@ -163,14 +163,13 @@ class ClientSignalTests(unittest.TestCase):
         peer = StalledPeer()
         self.addCleanup(peer.close)
         filename = "cancelled.bin"
-        self.server.search_response = (
-            f"200 1\r\n90 127.0.0.1 {peer.port}\r\n".encode())
+        self.server.search_response = b"200 1\r\n" + search_row(90, peer.port, 7, b"abcdefghij")
         client.send("search " + filename)
         client.expect(b"Found 1\r\n")
         client.expect(b"p2p> ")
         client.send("download 1")
         self.assertTrue(peer.sent.wait(timeout=3), f"Peer never sent a partial body: {peer.error!r}")
-        self.assertEqual(peer.request, f"GET {filename}\r\n".encode())
+        self.assertEqual(peer.request, f"GET 90 7 {filename}\r\n".encode())
 
         deadline = time.monotonic() + 3
         while True:
@@ -188,6 +187,9 @@ class ClientSignalTests(unittest.TestCase):
         self.assertFalse((client.directory / filename).exists(), "Cancellation published an incomplete file")
         self.assertEqual(list(client.directory.glob(".p2p-download-*")), [],
                          "Cancellation left a partial download on disk")
+        with self.server.lock:
+            self.assertFalse(any(line.startswith(b"REPORT ") for line in self.server.requests),
+                             "Local cancellation must not report a peer failure")
 
     def test_sigint_removes_partial_stalled_download(self):
         self.cancel_stalled_download(signal.SIGINT)

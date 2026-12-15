@@ -14,7 +14,7 @@ typedef struct PeerServer PeerServer;
  * Returns owned worker state or NULL/errno. Sets listener nonblocking, possibly
  * on failure; never closes that caller-owned listener or destroys the index.
  */
-PeerServer *peer_server_start(int listener, SharedIndex *index);
+PeerServer *peer_server_start(int listener, SharedIndex *index, uint32_t owner);
 /* Interrupt active sockets, join every worker, and free state. NULL is safe.
  * Owner-thread operation: do not call concurrently with another stop.
  */

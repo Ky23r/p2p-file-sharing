@@ -27,6 +27,7 @@ typedef struct {
     pthread_cond_t empty;
     session *head;
     size_t count;
+    uint64_t last_revision;
     bool stopping;
 } session_manager;
 
@@ -34,10 +35,14 @@ typedef struct {
     uint32_t client_id;
     char ip[INET_ADDRSTRLEN];
     uint16_t port;
+    file_version version;
 } file_match;
 
 enum session_result {
-    SESSION_OK, SESSION_BAD_REQUEST, SESSION_UNAUTHORIZED, SESSION_ID_IN_USE, SESSION_ERROR
+    SESSION_OK, SESSION_BAD_REQUEST, SESSION_UNAUTHORIZED, SESSION_CONFLICT, SESSION_ERROR
+};
+enum report_effect {
+    REPORT_IGNORED, REPORT_RECORDED, REPORT_UNCHANGED, REPORT_WITHDRAWN
 };
 int session_manager_init(session_manager *manager);
 void session_manager_destroy(session_manager *manager);
@@ -62,7 +67,12 @@ enum session_result session_hello(session_manager *manager, session *client,
  * logout and disconnect. No socket/log I/O occurs under that mutex.
  */
 enum session_result session_share(session_manager *manager, session *client,
-                                  uint32_t id, const char *filename);
+                                  uint32_t id, const char *filename, file_version *version);
+enum session_result session_ready(session_manager *manager, session *client,
+                                  const char *filename, uint64_t revision);
+enum session_result session_report(session_manager *manager, session *client, uint32_t owner,
+                                   const char *filename, uint64_t revision, enum report_reason reason,
+                                   enum report_effect *effect);
 enum session_result session_unshare(session_manager *manager, session *client,
                                     const char *filename);
 /* Excludes the requester. Caller frees the snapshot. Zero results sets matches=NULL and count=0.

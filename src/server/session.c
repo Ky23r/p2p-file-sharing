@@ -8,6 +8,9 @@
 
 struct shared_file {
     char filename[PROTOCOL_FILENAME_TOKEN_MAX + 1];
+    file_version version;
+    bool ready;
+    enum report_reason last_failure;
     shared_file *next;
 };
 
@@ -169,7 +172,7 @@ enum session_result session_login(session_manager *manager, session *client)
     if (client->port == 0)
         result = SESSION_BAD_REQUEST;
     else if (id_in_use(manager, client->client_id))
-        result = SESSION_ID_IN_USE;
+        result = SESSION_CONFLICT;
     else
         client->authenticated = true;
     pthread_mutex_unlock(&manager->mutex);
@@ -204,7 +207,7 @@ enum session_result session_hello(session_manager *manager, session *client,
 }
 
 enum session_result session_share(session_manager *manager, session *client,
-                                  uint32_t id, const char *filename)
+                                  uint32_t id, const char *filename, file_version *version)
 {
     pthread_mutex_lock(&manager->mutex);
     enum session_result result = SESSION_OK;
@@ -212,6 +215,8 @@ enum session_result session_share(session_manager *manager, session *client,
         result = SESSION_UNAUTHORIZED;
     } else if (id != client->client_id) {
         result = SESSION_BAD_REQUEST;
+    } else if (manager->last_revision == UINT64_MAX) {
+        result = SESSION_ERROR;
     } else {
         shared_file **link = find_file_link(client, filename);
         if (*link == NULL) {
@@ -222,6 +227,67 @@ enum session_result session_share(session_manager *manager, session *client,
                 strcpy((*link)->filename, filename);
                 (*link)->next = NULL;
             }
+        }
+        if (*link != NULL) {
+            version->revision = ++manager->last_revision;
+            (*link)->version = *version;
+            (*link)->ready = false;
+            (*link)->last_failure = REPORT_NONE;
+        }
+    }
+    pthread_mutex_unlock(&manager->mutex);
+    return result;
+}
+
+enum session_result session_ready(session_manager *manager, session *client,
+                                  const char *filename, uint64_t revision)
+{
+    pthread_mutex_lock(&manager->mutex);
+    enum session_result result = SESSION_UNAUTHORIZED;
+    if (client->authenticated) {
+        shared_file *file = *find_file_link(client, filename);
+        if (file == NULL || file->version.revision != revision)
+            result = SESSION_CONFLICT;
+        else {
+            file->ready = true;
+            result = SESSION_OK;
+        }
+    }
+    pthread_mutex_unlock(&manager->mutex);
+    return result;
+}
+
+enum session_result session_report(session_manager *manager, session *client, uint32_t owner,
+                                   const char *filename, uint64_t revision, enum report_reason reason,
+                                   enum report_effect *effect)
+{
+    bool source = reason == REPORT_SOURCE_MISSING || reason == REPORT_SOURCE_CHANGED;
+    *effect = REPORT_IGNORED;
+    pthread_mutex_lock(&manager->mutex);
+    enum session_result result = SESSION_OK;
+    if (!client->authenticated) {
+        result = SESSION_UNAUTHORIZED;
+    } else if (source != (client->client_id == owner)) {
+        result = SESSION_BAD_REQUEST;
+    } else {
+        /* A late report may refer to a disconnected owner or a replaced file.
+         * Only the current owner can withdraw an advertisement. */
+        for (session *peer = manager->head; peer != NULL; peer = peer->next) {
+            if (!peer->authenticated || peer->client_id != owner)
+                continue;
+            shared_file **link = find_file_link(peer, filename);
+            if (*link != NULL && (*link)->version.revision == revision) {
+                if (source) {
+                    remove_file(link);
+                    *effect = REPORT_WITHDRAWN;
+                } else if ((*link)->last_failure == reason) {
+                    *effect = REPORT_UNCHANGED;
+                } else {
+                    (*link)->last_failure = reason;
+                    *effect = REPORT_RECORDED;
+                }
+            }
+            break;
         }
     }
     pthread_mutex_unlock(&manager->mutex);
@@ -257,9 +323,13 @@ enum session_result session_search(session_manager *manager, session *client,
     enum session_result result = client->authenticated ? SESSION_OK : SESSION_UNAUTHORIZED;
     if (result == SESSION_OK) {
         size_t found = 0;
-        for (session *peer = manager->head; peer != NULL; peer = peer->next)
-            if (peer != client && peer->authenticated && *find_file_link(peer, filename) != NULL)
+        for (session *peer = manager->head; peer != NULL; peer = peer->next) {
+            if (peer == client || !peer->authenticated)
+                continue;
+            shared_file *file = *find_file_link(peer, filename);
+            if (file != NULL && file->ready)
                 found++;
+        }
         file_match *snapshot = found == 0 ? NULL : calloc(found, sizeof(*snapshot));
         if (found != 0 && snapshot == NULL) {
             result = SESSION_ERROR;
@@ -269,11 +339,12 @@ enum session_result session_search(session_manager *manager, session *client,
                 if (peer == client || !peer->authenticated)
                     continue;
                 shared_file *file = *find_file_link(peer, filename);
-                if (file == NULL)
+                if (file == NULL || !file->ready)
                     continue;
                 snapshot[i].client_id = peer->client_id;
                 strcpy(snapshot[i].ip, peer->ip);
                 snapshot[i].port = peer->port;
+                snapshot[i].version = file->version;
                 i++;
             }
             *matches = snapshot;

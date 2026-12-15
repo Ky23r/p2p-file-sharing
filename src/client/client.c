@@ -373,7 +373,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IOLBF, 0);
     /* Input polling must see every byte, including redirected multi-line input. */
     setvbuf(stdin, NULL, _IONBF, 0);
-    peers = peer_server_start(peer_listener, index);
+    peers = peer_server_start(peer_listener, index, id);
     if (peers == NULL) {
         perror("Starting peer workers");
         goto cleanup;

@@ -1,7 +1,9 @@
 """Exercise client behavior with controlled discovery replies and TCP peers."""
 
 import concurrent.futures
+from hashlib import sha256
 import io
+import os
 from pathlib import Path
 import queue
 import socket
@@ -11,7 +13,7 @@ import threading
 import time
 import unittest
 
-from control_fixture import ControlFixture, filename_token
+from control_fixture import ControlFixture, filename_token, search_row
 
 BINARY = Path(__file__).resolve().parents[2] / "client"
 
@@ -163,10 +165,19 @@ class ClientFileTests(unittest.TestCase):
         client.send("share " + name)
         client.expect("Shared")
 
+    def get_request(self, client, name):
+        owner = int((client.directory / "config.txt").read_text())
+        token = filename_token(name)
+        with self.server.lock:
+            peer = self.server.peers.get(owner)
+            share = peer[2].get(token.encode()) if peer else None
+            revision = share.revision if share else 1
+        return f"GET {owner} {revision} {token}\r\n".encode()
+
     def peer_get(self, client, name, request=None):
         with socket.create_connection(("127.0.0.1", client.peer_port), timeout=4) as peer:
             peer.settimeout(4)
-            peer.sendall(request if request is not None else f"GET {filename_token(name)}\r\n".encode())
+            peer.sendall(request if request is not None else self.get_request(client, name))
             response = bytearray()
             while True:
                 block = peer.recv(65536)
@@ -192,8 +203,10 @@ class ClientFileTests(unittest.TestCase):
         self.assertIn("Unknown command", client.errors())
         with self.server.lock:
             self.assertEqual(self.server.requests,
-                             [f"HELLO 1 {client.peer_port}\r\n".encode(),
-                              b"LOGIN alice LocalTest!42\r\n", b"SHARE 1 file.bin\r\n"])
+                             [f"HELLO 1 {client.peer_port} 2\r\n".encode(),
+                              b"LOGIN alice LocalTest!42\r\n",
+                              f"SHARE 1 file.bin 4 {sha256(b'data').hexdigest()}\r\n".encode(),
+                              b"READY file.bin 1\r\n"])
 
     def test_peer_upload_binary_empty_and_parallel_requests(self):
         uploader = self.client()
@@ -220,11 +233,12 @@ class ClientFileTests(unittest.TestCase):
                 position = end
             self.assertEqual(stream.read(), b"")
 
-    def test_upload_ends_at_source_eof_after_changes(self):
+    def test_mutation_mid_upload_aborts_without_end_and_withdraws_revision(self):
         uploader = self.client()
         uploader.login()
         size = 16 * 1024 * 1024
-        for name, size_change in (("grown.bin", 4096), ("truncated.bin", -4096), ("edited.bin", 0)):
+        changes = (("grown.bin", 4096), ("truncated.bin", -4096), ("edited.bin", 0))
+        for revision, (name, size_change) in enumerate(changes, start=1):
             with self.subTest(name=name):
                 source = uploader.directory / name
                 with source.open("wb") as output:
@@ -236,7 +250,7 @@ class ClientFileTests(unittest.TestCase):
                     peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
                     peer.settimeout(5)
                     peer.connect(("127.0.0.1", uploader.peer_port))
-                    peer.sendall(f"GET {name}\r\n".encode())
+                    peer.sendall(self.get_request(uploader, name))
                     self.assertEqual(stream.readline(), b"200\r\n")
                     with source.open("r+b") as output:
                         if size_change < 0:
@@ -244,19 +258,18 @@ class ClientFileTests(unittest.TestCase):
                         else:
                             output.seek(size if size_change else size - 4096)
                             output.write(b"x" * 4096)
-                    expected_size = size + size_change
                     received = 0
-                    with source.open("rb") as expected:
-                        while received < expected_size:
-                            tag, length = stream.readline().split()
-                            length = int(length)
-                            self.assertGreater(length, 0)
-                            self.assertLessEqual(length, 65536)
-                            received += length
-                            self.assertLessEqual(received, expected_size)
-                            self.assertEqual(tag, b"<end>" if received == expected_size else b"<data>")
-                            self.assertEqual(stream.read(length), expected.read(length))
-                    self.assertEqual(stream.read(1), b"")
+                    while line := stream.readline():
+                        tag, length = line.split()
+                        self.assertEqual(tag, b"<data>", "Changed file must never finish successfully")
+                        length = int(length)
+                        self.assertGreater(length, 0)
+                        self.assertLessEqual(length, 65536)
+                        self.assertEqual(len(stream.read(length)), length)
+                        received += length
+                        self.assertLessEqual(received, size)
+                self.server.wait_for_request(f"REPORT 1 {revision} {name} SOURCE_CHANGED\r\n".encode())
+                self.assertEqual(self.peer_get(uploader, name), b"404\r\n")
 
     def test_discovery_download_unshare_and_logout(self):
         uploader, downloader = self.client(), self.client()
@@ -288,8 +301,8 @@ class ClientFileTests(unittest.TestCase):
         self.assertEqual(client.process.wait(timeout=5), 1)
         self.assertIn("control connection failed", client.errors())
 
-    def result(self, peer_port, identity=90):
-        self.server.search_response = f"200 1\r\n{identity} 127.0.0.1 {peer_port}\r\n".encode()
+    def result(self, peer_port, contents=b"abcd", identity=90, revision=7):
+        self.server.search_response = b"200 1\r\n" + search_row(identity, peer_port, revision, contents)
 
     def search(self, client, query="file.bin"):
         client.send("search " + query)
@@ -302,11 +315,12 @@ class ClientFileTests(unittest.TestCase):
         for contents, name in ((b"a\0\nb\xff\r\n<end> 0\r\n", "file.bin"), (b"", "file.empty")):
             peer = PeerFixture(single_frame_reply(contents), wait_for_client=True)
             self.addCleanup(peer.close)
-            self.result(peer.port)
+            self.result(peer.port, contents)
             self.search(client, name)
             client.send("download 1")
             client.expect("Downloaded " + name)
             self.assertTrue(peer.client_closed.wait(1))
+            self.assertEqual(peer.request, f"GET 90 7 {name}\r\n".encode())
             self.assertEqual((client.directory / name).read_bytes(), contents)
         self.assertEqual(list(client.directory.glob(".p2p-download-*")), [])
 
@@ -318,11 +332,27 @@ class ClientFileTests(unittest.TestCase):
                     f"<end> {len(contents) - 3}\r\n".encode() + contents[3:])
         peer = PeerFixture(response, fragments=True)
         self.addCleanup(peer.close)
-        self.result(peer.port)
+        self.result(peer.port, contents)
         self.search(client)
         client.send("download 1")
         client.expect("Downloaded file.bin")
         self.assertEqual((client.directory / "file.bin").read_bytes(), contents)
+
+    def test_same_size_wrong_digest_is_reported_and_never_published(self):
+        client = self.client()
+        client.login()
+        peer = PeerFixture(single_frame_reply(b"abXd"))
+        self.addCleanup(peer.close)
+        revision = 2**64 - 1
+        self.result(peer.port, b"abcd", revision=revision)
+        self.search(client, "two words.bin")
+        client.send("download 1\nsearch two words.bin")
+        self.assertEqual(len(client.search_results()), 1)
+        self.assertIn("integrity check failed", client.errors())
+        self.assertEqual(peer.request, f"GET 90 {revision} two%20words.bin\r\n".encode())
+        self.server.wait_for_request(f"REPORT 90 {revision} two%20words.bin INTEGRITY\r\n".encode())
+        self.assertFalse((client.directory / "two words.bin").exists())
+        self.assertEqual(list(client.directory.glob(".p2p-download-*")), [])
 
     def test_remote_failures_remove_partial_downloads(self):
         client = self.client()
@@ -335,6 +365,9 @@ class ClientFileTests(unittest.TestCase):
             (header + b"<data> 4\r\nabcd", "transfer failed"),
             (header + b"<data> 0\r\n", "transfer failed"),
             (header + b"<data> 65537\r\n", "transfer failed"),
+            (header + b"<end> 3\r\nabc", "transfer failed"),
+            (header + b"<end> 5\r\nabcde", "transfer failed"),
+            (header + b"<data> 3\r\nabc<end> 2\r\nde", "transfer failed"),
             (header + b"<end> 4\nabcd", "transfer failed"),
             (header + b"<end> 4\x00\r\nabcd", "transfer failed"),
             (header + b"<unknown> 4\r\nabcd", "transfer failed"),
@@ -346,26 +379,31 @@ class ClientFileTests(unittest.TestCase):
             (header + b"<end> 18446744073709551616\r\n", "transfer failed"),
             (b"400\r\n", "transfer failed"),
             (b"404\r\n", "file unavailable"),
+            (b"409\r\n", "stale search result"),
             (b"503\r\n", "transfer failed"),
             (b"550 Other rejection\r\n", "transfer failed"),
             (b"550\r\n", "transfer failed"),
             (b"x" * 4097 + b"\r\n", "transfer failed"),
         ]
-        for response, reason in cases:
+        status_reports = {b"404\r\n": "NOT_FOUND", b"409\r\n": "STALE", b"503\r\n": "UNAVAILABLE"}
+        for revision, (response, reason) in enumerate(cases, start=1):
             with self.subTest(reason=reason, response=response[:40]):
                 peer = PeerFixture(response)
                 self.addCleanup(peer.close)
-                self.result(peer.port)
+                self.result(peer.port, revision=revision)
                 self.search(client)
                 offset = len(client.errors())
                 client.send("download 1\nsearch file.bin")
                 self.assertEqual(len(client.search_results()), 1)
                 self.assertIn(reason, client.errors()[offset:])
+                report = status_reports.get(response, "TRANSFER")
+                self.server.wait_for_request(f"REPORT 90 {revision} file.bin {report}\r\n".encode())
                 self.assertFalse((client.directory / "file.bin").exists())
                 self.assertEqual(list(client.directory.glob(".p2p-download-*")), [])
         with self.server.lock:
             commands = [line.split()[0] for line in self.server.requests]
-            self.assertEqual(commands, [b"HELLO", b"LOGIN"] + [b"SEARCH"] * (2 * len(cases)))
+            self.assertEqual(commands.count(b"SEARCH"), 2 * len(cases))
+            self.assertEqual(commands.count(b"REPORT"), len(cases))
 
     def test_refused_peer_connection_keeps_control_usable(self):
         client = self.client()
@@ -375,6 +413,7 @@ class ClientFileTests(unittest.TestCase):
         client.send("download 1\nlogout")
         client.expect("Logged out")
         self.assertIn("could not connect", client.errors())
+        self.server.wait_for_request(b"REPORT 90 7 file.bin CONNECT\r\n")
 
     def test_download_never_overwrites_existing_file_or_symlink(self):
         client = self.client()
@@ -423,6 +462,49 @@ class ClientFileTests(unittest.TestCase):
         self.assertEqual((client.directory / "config.txt").read_bytes(), saved_id)
         self.assertEqual(self.peer_get(restarted, "file.bin"), single_frame_reply(b"data"))
 
+    def test_peer_can_serve_as_soon_as_ready_becomes_visible(self):
+        owner, viewer = self.client(), self.client()
+        owner.login()
+        viewer.login()
+        (owner.directory / "file.bin").write_bytes(b"data")
+        ack, ready = threading.Event(), threading.Event()
+        self.addCleanup(ack.set)
+        self.addCleanup(ready.set)
+        self.server.hold_reply = {b"SHARE": ack, b"READY": ready}
+        owner.send("share file.bin")
+        self.server.wait_for_request(f"SHARE 1 file.bin 4 {sha256(b'data').hexdigest()}\r\n".encode())
+        viewer.send("search file.bin")
+        self.assertEqual(viewer.search_results(), [])
+        self.assertEqual(self.peer_get(owner, "file.bin"), b"404\r\n")
+        ack.set()
+        self.server.wait_for_request(b"READY file.bin 1\r\n")
+        viewer.send("search file.bin")
+        self.assertEqual(len(viewer.search_results()), 1)
+        viewer.send("download 1")
+        viewer.expect("Downloaded file.bin")
+        self.assertEqual((viewer.directory / "file.bin").read_bytes(), b"data")
+        ready.set()
+        owner.expect("Shared")
+
+    def test_ready_rejection_disables_local_revision_until_retry(self):
+        client = self.client()
+        client.login()
+        (client.directory / "file.bin").write_bytes(b"data")
+        self.server.ready_response = b"409\r\n"
+        client.send("share file.bin\nshares")
+        client.expect("file.bin (pending)")
+        self.assertEqual(self.peer_get(client, "file.bin"), b"404\r\n")
+        self.server.ready_response = b"200\r\n"
+        client.send("share file.bin")
+        client.expect("Shared")
+        self.assertEqual(self.peer_get(client, "file.bin"), single_frame_reply(b"data"))
+
+    def test_legacy_server_rejection_explains_version_requirement(self):
+        self.server.hello_responses = [b"400\r\n"]
+        client = self.client()
+        self.assertNotEqual(client.process.wait(timeout=5), 0)
+        self.assertIn("protocol v2", client.errors())
+
     def test_pending_share_is_not_served_and_share_retries(self):
         client = self.client()
         (client.directory / "file.bin").write_bytes(b"data")
@@ -433,37 +515,70 @@ class ClientFileTests(unittest.TestCase):
         client.login()
         client.expect("Server error")
         self.assertEqual(self.peer_get(client, "file.bin"), b"404\r\n")
-        self.server.share_response = b"200\r\n"
+        self.server.share_response = None
         client.send("share file.bin")
         client.expect("Shared")
         self.assertEqual(self.peer_get(client, "file.bin"), single_frame_reply(b"data"))
 
-    def test_upload_serves_changed_source_and_rejects_invalid_requests_and_paths(self):
+    def test_upload_validates_get_owner_revision_name_and_framing(self):
         client = self.client()
         client.login()
         self.share(client, "file.bin", b"data")
-        self.assertEqual(self.peer_get(client, "file.bin", b"gEt file.bin\r\n"), single_frame_reply(b"data"))
-        for request in (b"GET ..\r\n", b"GET a%2Fb\r\n", b"GET %00\r\n", b"GET %66ile.bin\r\n",
-                        b"GET  file.bin\r\n", b"GET\r\n"):
+        for request in (b"GET 2 1 file.bin\r\n", b"GET 1 2 file.bin\r\n"):
+            self.assertEqual(self.peer_get(client, "file.bin", request), b"409\r\n")
+        self.assertEqual(self.peer_get(client, "file.bin", b"gEt 1 1 file.bin\r\n"), single_frame_reply(b"data"))
+        for request in (b"GET 1 1 ..\r\n", b"GET 1 1 a%2Fb\r\n", b"GET 1 1 %00\r\n",
+                        b"GET 1 1 %66ile.bin\r\n", b"GET 1 1  file.bin\r\n", b"GET\r\n",
+                        b"GET file.bin\r\n", b"GET 4294967296 1 file.bin\r\n",
+                        b"GET 1 0 file.bin\r\n", b"GET 1 18446744073709551616 file.bin\r\n"):
             self.assertEqual(self.peer_get(client, "file.bin", request), b"400\r\n")
-        for request in (b"GET file.bin\n", b"GET\x00 x\r\n", b"PUT file.bin\r\n",
-                        b"PUT a b c d e\r\n", b"SEARCH file.bin\r\n"):
+        for request in (b"GET 1 1 file.bin\n", b"GET\x00 1 1 x\r\n", b"PUT 1 1 file.bin\r\n",
+                        b"PUT a b c d e\r\n", b"SEARCH 1 1 file.bin\r\n"):
             self.assertEqual(self.peer_get(client, "file.bin", request), b"400\r\n")
-        longest = "%" * 255
-        self.share(client, longest, b"data")
-        request = b"GET " + b"%25" * 255
-        self.assertEqual(self.peer_get(client, longest, request + b"\r\n"), single_frame_reply(b"data"))
-        self.assertEqual(self.peer_get(client, longest, request + b"a\r\n"), b"400\r\n")
         with socket.create_connection(("127.0.0.1", client.peer_port), timeout=4) as peer:
-            peer.sendall(b"GET file.bin\r")
+            peer.sendall(b"GET 1 1 file.bin\r")
             peer.shutdown(socket.SHUT_WR)
             self.assertEqual(peer.recv(1), b"")
-        source = client.directory / "file.bin"
-        source.write_bytes(b"changed size")
-        self.assertEqual(self.peer_get(client, "file.bin"), single_frame_reply(b"changed size"))
-        source.unlink()
-        self.assertEqual(self.peer_get(client, "file.bin"), b"404\r\n")
+
+    def test_maximum_get_header(self):
+        client = Client(self.directory / "max", self.server.port, identity=2**32 - 1)
+        self.addCleanup(client.close)
+        client.login()
+        self.server.next_revision = 2**64 - 1
+        longest = "%" * 255
+        self.share(client, longest, b"data")
+        request = b"GET 4294967295 18446744073709551615 " + b"%25" * 255
+        self.assertEqual(len(request + b"\r\n"), 803)
+        self.assertEqual(self.peer_get(client, longest, request + b"\r\n"), single_frame_reply(b"data"))
+        self.assertEqual(self.peer_get(client, longest, request + b"a\r\n"), b"400\r\n")
+
+    def test_changed_source_needs_new_share_even_when_size_is_unchanged(self):
+        client = self.client()
+        client.login()
         self.share(client, "file.bin", b"data")
+        source = client.directory / "file.bin"
+        for revision, contents in enumerate((b"edit", b"changed size"), start=1):
+            with self.subTest(contents=contents):
+                old_request = self.get_request(client, "file.bin")
+                original_time = source.stat().st_mtime_ns
+                source.write_bytes(contents)
+                # Force an observable change even on a coarse timestamp filesystem.
+                os.utime(source, ns=(original_time, original_time + 2_000_000_000))
+                self.assertEqual(self.peer_get(client, "file.bin", old_request), b"409\r\n")
+                self.server.wait_for_request(f"REPORT 1 {revision} file.bin SOURCE_CHANGED\r\n".encode())
+                client.send("shares")
+                client.expect("file.bin (pending)")
+                self.assertEqual(self.peer_get(client, "file.bin", old_request), b"404\r\n")
+                client.send("share file.bin")
+                client.expect("Shared")
+                self.assertEqual(self.peer_get(client, "file.bin", old_request), b"409\r\n")
+                self.assertEqual(self.peer_get(client, "file.bin"), single_frame_reply(contents))
+
+    def test_upload_does_not_follow_replaced_symlink(self):
+        client = self.client()
+        client.login()
+        self.share(client, "file.bin", b"data")
+        source = client.directory / "file.bin"
         source.unlink()
         outside = self.directory / "outside"
         outside.write_bytes(b"secret")
@@ -471,16 +586,23 @@ class ClientFileTests(unittest.TestCase):
         self.assertEqual(self.peer_get(client, "file.bin"), b"404\r\n")
 
     def test_invalid_search_results_close_control_and_disable_serving(self):
-        row = b"90 127.0.0.1 9001\r\n"
+        row = search_row(90, 9001, 7, b"abcd")
         one = b"200 1\r\n"
         two = b"200 2\r\n"
         responses = [b"200\r\n", b"200 0\n", b"200 0\x00bad\r\n", b"200 -1\r\n",
                      b"200 18446744073709551616\r\n", b"200 0 extra\r\n", b"250 0\r\n",
                      b"404\r\n", b"409\r\n", b"503\r\n", b"599\r\n",
-                     two + row + row, two + row + b"9 127.0.0.1 9001\r\n",
+                     two + row + row, two + row + search_row(9, 9001, 8, b"abcd"),
+                     one + b"90 127.0.0.1 9001\r\n",
                      one + row.replace(b"127.0.0.1", b"999.1.1.1"),
                      one + row.replace(b"9001", b"0"), one + row.replace(b"9001", b"9001 extra"),
                      one + row.replace(b"90 ", b"4294967296 "),
+                     one + row.replace(b" 7 ", b" 0 "),
+                     one + row.replace(b" 7 ", b" 18446744073709551616 "),
+                     one + row.replace(b" 4 ", b" -1 "),
+                     one + row.replace(b" 4 ", b" 18446744073709551616 "),
+                     one + row[:-3] + b"\r\n", one + row[:-2] + b"1\r\n",
+                     one + row.upper(), one + row[:-3] + b"z\r\n",
                      None, two + row + b"500\r\n"]
         for response in responses:
             with self.subTest(response=response):
@@ -488,7 +610,7 @@ class ClientFileTests(unittest.TestCase):
                 client.login()
                 self.share(client, "file.bin", b"data")
                 self.server.search_response = (response if response is not None else
-                                               one + f"{self.next_id} 127.0.0.1 9001\r\n".encode())
+                                               one + search_row(self.next_id, 9001, 7, b"abcd"))
                 client.send("search file.bin")
                 client.expect(None)
                 self.assertEqual(client.process.wait(timeout=5), 1)
@@ -496,7 +618,7 @@ class ClientFileTests(unittest.TestCase):
     def test_truncated_search_result_is_not_available_for_download(self):
         client = self.client()
         client.login()
-        self.server.search_response = b"200 2\r\n90 127.0.0.1 9001\r\n"
+        self.server.search_response = b"200 2\r\n" + search_row(90, 9001, 7, b"abcd")
         self.server.close_after_search = True
         client.send("search file.bin")
         client.expect(None)
@@ -551,7 +673,12 @@ class ClientFileTests(unittest.TestCase):
         with self.server.lock:
             self.assertEqual(self.peer_get(client, "file.bin"), b"404\r\n")
             commands = [line.split()[0] for line in self.server.requests]
-            self.assertEqual(commands, [b"HELLO", b"LOGIN", b"SHARE"])
+            self.assertEqual(commands, [b"HELLO", b"LOGIN", b"SHARE", b"READY"])
+        self.server.wait_for_request(b"REPORT 1 1 file.bin SOURCE_MISSING\r\n")
+        with self.server.lock:
+            self.assertNotIn(b"file.bin", self.server.peers[1][2])
+        client.send("shares")
+        client.expect("file.bin (pending)")
         client.send("logout")
         client.expect("Logged out")
 
@@ -581,8 +708,8 @@ class ClientFileTests(unittest.TestCase):
     def test_search_accepts_more_than_128_results(self):
         client = self.client()
         client.login()
-        rows = "".join(f"{identity} 127.0.0.1 9001\r\n" for identity in range(2, 262))
-        self.server.search_response = ("200 260\r\n" + rows).encode()
+        rows = b"".join(search_row(identity, 9001, identity, b"") for identity in range(2, 262))
+        self.server.search_response = b"200 260\r\n" + rows
         client.send("search file.bin")
         results = client.search_results()
         self.assertEqual(len(results), 260)
@@ -619,6 +746,19 @@ class ClientFileTests(unittest.TestCase):
         restarted.login()
         restarted.expect("Shared")
         self.assertEqual(self.peer_get(restarted, "file.bin"), single_frame_reply(b"data"))
+
+    def test_replaced_catalog_is_never_overwritten_by_share(self):
+        client = self.client()
+        client.login()  # The process has opened and reserved its catalog.
+        catalog = client.directory / "index.txt"
+        catalog.rename(client.directory / "index.saved")
+        catalog.write_bytes(b"unrelated file")
+        (client.directory / "sample.bin").write_bytes(b"hello")
+        client.send("share sample.bin\nlogout")
+        client.expect("Logged out")
+        self.assertIn("Cannot share file", client.errors())
+        self.assertEqual(catalog.read_bytes(), b"unrelated file")
+        self.assertEqual(list(client.directory.glob("index.txt.tmp.*")), [])
 
     def test_failed_catalog_removal_keeps_local_share_and_server_listing(self):
         client = self.client()
@@ -686,13 +826,12 @@ class ClientFileTests(unittest.TestCase):
         client.login()
         viewer.login()
         self.share(client, "file.bin", b"data")
-        (client.directory / "file.bin").write_bytes(b"different length")
         self.server.share_response = b"500\r\n"
         client.send("share file.bin")
         client.expect("Server error")
         viewer.send("search file.bin")
         self.assertEqual(len(viewer.search_results()), 1)
-        self.assertEqual(self.peer_get(client, "file.bin"), single_frame_reply(b"different length"))
+        self.assertEqual(self.peer_get(client, "file.bin"), single_frame_reply(b"data"))
 
 
 if __name__ == "__main__":
