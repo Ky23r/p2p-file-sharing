@@ -7,8 +7,12 @@ POSIX sockets, pthreads, and OpenSSL. Ubuntu 20.04 is the project target.
 ## Build and run
 
 Install `build-essential`, `libssl-dev`, and `python3`, then run `make`.
-Build the server and clients from the same version so they use the same
-protocol.
+Run `make test` for the C checks and Python TCP integration tests.
+
+Build and restart the server and **all** peers together. Wire protocol v2
+requires `HELLO <id> <port> 2`. A v1 binary cannot join a v2 session.
+Keep existing accounts, ID files, catalogs and downloads. The terminal
+commands are unchanged.
 
 Start the server in its own terminal and wait for `READY`.
 
@@ -77,9 +81,19 @@ then `download NUMBER` with the number shown for the desired peer. Search
 displays `Found <count>` before the numbered results. A completed download
 is saved under the requested filename in the download directory.
 
-The client announces its ID and peer port when it connects. After login it
-publishes any readable shares saved in its catalog. If a source is later
-deleted, the owner can remove its listing with `unshare NAME`.
+After login the client reads each saved source to compute SHA-256. Sharing
+a new file or publishing it again also reads it once. A file becomes
+discoverable after the owner enables uploads for the assigned revision
+and sends `READY`. The downloader verifies the selected owner, revision,
+length and digest before publishing a file. Existing destinations are
+preserved. The client reserves its catalog path at startup.
+
+If the owner detects a missing or changed source on a download request,
+it reports that revision for withdrawal. The local entry becomes `pending`.
+Restore the source and run `share PATH` to publish it again, or use
+`unshare NAME` to remove it. Search again after a stale result. A downloader
+report alone records the error and leaves the owner's listing available.
+Local disk errors and cancellation do not trigger peer reports.
 
 ## Project structure
 
