@@ -56,19 +56,44 @@ static size_t find_entry(SharedIndex *index, const char *name)
     return i;
 }
 
-int shared_file_open(const char *path)
+static int shared_file_open(const char *path, off_t *size)
 {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
         return -1;
     struct stat info;
     int result = fstat(fd, &info);
-    if (result == 0 && S_ISREG(info.st_mode))
+    if (result == 0 && S_ISREG(info.st_mode) && info.st_size >= 0) {
+        if (size != NULL)
+            *size = info.st_size;
         return fd;
+    }
     int error = result < 0 ? errno : EINVAL;
     close(fd);
     errno = error;
     return -1;
+}
+
+/* A virtual file can look like a regular file yet return data with st_size
+ * zero. Check the first byte outside the index and control locks. */
+int shared_file_probe(const char *path)
+{
+    off_t size;
+    int fd = shared_file_open(path, &size);
+    if (fd < 0)
+        return -1;
+    unsigned char byte;
+    ssize_t count;
+    do {
+        count = read(fd, &byte, 1);
+    } while (count < 0 && errno == EINTR);
+    int error = errno;
+    close(fd);
+    if (count < 0 || (count == 0) != (size == 0)) {
+        errno = count < 0 ? error : EINVAL;
+        return -1;
+    }
+    return 0;
 }
 
 static bool catalog_matches(const struct stat *saved, const struct stat *current)
@@ -337,7 +362,7 @@ int shared_index_add(SharedIndex *index, const char *path, SharedFile *entry)
         errno = EINVAL;
         return -1;
     }
-    int fd = shared_file_open(canonical);
+    int fd = shared_file_open(canonical, NULL);
     if (fd < 0) {
         free(canonical);
         return -1;
@@ -371,6 +396,42 @@ int shared_index_add(SharedIndex *index, const char *path, SharedFile *entry)
     pthread_mutex_unlock(&index->writer);
     free(canonical);
     return result;
+}
+
+bool shared_index_suspend_missing(SharedIndex *index, const char *path, SharedFile *entry)
+{
+    /* realpath(path) failed. Resolve the parent only, so that a typo in
+     * a different directory cannot withdraw a share with the same name. */
+    const char *slash = strrchr(path, '/');
+    const char *name = slash == NULL ? path : slash + 1;
+    if (!protocol_valid_filename(name))
+        return false;
+    char *dir = slash == NULL ? strdup(".") : strndup(path, (size_t)(name - path));
+    if (dir == NULL)
+        return false;
+    char *parent = realpath(dir, NULL);
+    free(dir);
+    if (parent == NULL)
+        return false;
+    char canonical[FILE_PATH_CAP];
+    int n = snprintf(canonical, sizeof(canonical), "%s%s%s", parent, strcmp(parent, "/") ? "/" : "", name);
+    free(parent);
+    struct stat info;
+    if (n < 0 || (size_t)n >= sizeof(canonical) || lstat(canonical, &info) == 0 || errno != ENOENT)
+        return false;
+
+    /* Only the CLI adds or republishes a path. A GET may already have
+     * suspended it and queued its own report while we checked the disk. */
+    pthread_mutex_lock(&index->mutex);
+    size_t pos = find_entry(index, name);
+    bool suspend = pos < index->count && index->entries[pos].announced &&
+                   strcmp(index->entries[pos].path, canonical) == 0;
+    if (suspend) {
+        index->entries[pos].announced = false;
+        *entry = index->entries[pos];
+    }
+    pthread_mutex_unlock(&index->mutex);
+    return suspend;
 }
 
 int shared_index_remove(SharedIndex *index, const char *name)
@@ -491,7 +552,7 @@ int shared_index_open(SharedIndex *index, const char *name, uint64_t *generation
     errno = ENODATA;
     if (index->online && position < index->count && index->entries[position].announced) {
         *generation = index->entries[position].generation;
-        fd = shared_file_open(index->entries[position].path);
+        fd = shared_file_open(index->entries[position].path, NULL);
     }
     pthread_mutex_unlock(&index->mutex);
     return fd;

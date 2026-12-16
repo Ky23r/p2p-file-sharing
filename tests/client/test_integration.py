@@ -289,6 +289,34 @@ class ClientServerIntegrationTests(unittest.TestCase):
         self.owner.send("shares")
         self.owner.expect(f"{name} (pending)")
 
+    def test_reshare_missing_source_withdraws_only_its_announcement(self):
+        name = "old data.bin"
+        self.share(name, b"original")
+        catalog = self.owner.directory / "index.txt"
+        saved = catalog.read_bytes()
+        rows = [self.expected_row(name)]
+        self.assertEqual(self.search(self.viewer, name), rows)
+
+        # A typo in another directory must not affect a valid share.
+        (self.owner.directory / "other").mkdir()
+        self.owner.send("share other/" + name + "\nshares")
+        self.owner.expect(name + " (shared)")
+        self.assertEqual(self.search(self.viewer, name), rows)
+        self.download_current(name, b"original")
+
+        (self.owner.directory / name).unlink()
+        self.owner.send("share ./" + name + "\nshares")
+        self.owner.expect(name + " (pending)")
+        self.assertEqual(self.search(self.viewer, name), [])
+        self.assertEqual(catalog.read_bytes(), saved)
+        log = self.server.accounts.with_suffix(".db.log").read_text()
+        self.assertEqual(log.count("command=UNSHARE result=200 filename=old%20data.bin"), 1)
+        self.assertNotIn("command=REPORT", log)
+        self.share(name, b"restored")
+        self.assertEqual(self.search(self.viewer, name), rows)
+        (self.viewer.directory / name).unlink()
+        self.download_current(name, b"restored")
+
     def test_source_read_failure_prevents_publication(self):
         # Linux exposes this as a regular file, but offset zero is unmapped.
         self.owner.send("share /proc/self/mem")

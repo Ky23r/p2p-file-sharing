@@ -2,6 +2,7 @@
 
 import concurrent.futures
 import io
+import mmap
 import os
 from pathlib import Path
 import queue
@@ -226,6 +227,30 @@ class ClientFileTests(unittest.TestCase):
                 position = end
             self.assertEqual(stream.read(), b"")
 
+    def test_zero_size_virtual_source_is_not_published(self):
+        client = self.client()
+        client.login()
+        source = Path("/proc/version")
+        self.assertEqual(source.stat().st_size, 0)
+        self.assertTrue(source.read_bytes())
+        client.send("share /proc/version\nsearch absent")
+        self.assertEqual(client.search_results(), [])
+        self.assertNotIn(b"SHARE 1 version\r\n", self.server.requests)
+        self.assertIn("Cannot share", client.errors())
+
+    def test_virtual_source_replacing_an_empty_file_invalidates_the_share(self):
+        client = self.client()
+        client.login()
+        public = client.directory / "public"
+        public.mkdir()
+        self.share(client, "public/version", b"")
+        self.assertEqual(self.peer_get(client, "version"), single_frame_reply(b""))
+        public.rename(client.directory / "old")
+        public.symlink_to("/proc", target_is_directory=True)
+        self.assertNotIn(b"<end>", self.peer_get(client, "version"))
+        self.server.wait_for_request(b"REPORT 1 version\r\n")
+        self.assertEqual(self.peer_get(client, "version"), b"404\r\n")
+
     def test_mutation_mid_upload_aborts_without_end_and_withdraws_share(self):
         uploader = self.client()
         uploader.login()
@@ -263,6 +288,40 @@ class ClientFileTests(unittest.TestCase):
                         self.assertLessEqual(received, size)
                 self.server.wait_for_request(f"REPORT 1 {name}\r\n".encode())
                 self.assertEqual(self.peer_get(uploader, name), b"404\r\n")
+
+    def test_mapped_edit_during_upload_cannot_finish_with_mixed_bytes(self):
+        uploader = self.client()
+        uploader.login()
+        name = "mapped.bin"
+        source = uploader.directory / name
+        with source.open("w+b") as output:
+            output.truncate(16 * 1024 * 1024)
+            with mmap.mmap(output.fileno(), 0, access=mmap.ACCESS_WRITE) as data:
+                # Both pages are already dirty when GET starts. Further mapped
+                # writes need not change timestamps or trigger inotify.
+                data[0] = data[-1] = ord("A")
+                uploader.send("share " + name)
+                uploader.expect("Shared")
+                with socket.socket() as peer, peer.makefile("rb") as stream:
+                    peer.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+                    peer.settimeout(5)
+                    peer.connect(("127.0.0.1", uploader.peer_port))
+                    peer.sendall(self.get_request(uploader, name))
+                    self.assertEqual(stream.readline(), b"200\r\n")
+                    tag, size = stream.readline().split()
+                    self.assertEqual(tag, b"<data>")
+                    self.assertEqual(stream.read(int(size))[:1], b"A")
+                    # AA -> BA -> BB. A completed AB would never have existed.
+                    data[0] = ord("B")
+                    data[-1] = ord("B")
+                    while line := stream.readline():
+                        tag, size = line.split()
+                        self.assertEqual(tag, b"<data>")
+                        self.assertEqual(len(stream.read(int(size))), int(size))
+        self.server.wait_for_request(b"REPORT 1 mapped.bin\r\n")
+        uploader.send("shares")
+        uploader.expect("mapped.bin (pending)")
+        self.assertEqual(self.peer_get(uploader, name), b"404\r\n")
 
     def test_discovery_download_unshare_and_logout(self):
         uploader, downloader = self.client(), self.client()

@@ -30,6 +30,9 @@ void shared_index_destroy(SharedIndex *index);
  * Same name/path is idempotent; a different path with that name gives EEXIST.
  */
 int shared_index_add(SharedIndex *index, const char *path, SharedFile *entry);
+/* On an explicit retry of a missing path, suspend only the matching active
+ * entry. Return its name for UNSHARE and keep its saved path for recovery. */
+bool shared_index_suspend_missing(SharedIndex *index, const char *path, SharedFile *entry);
 /* Idempotent removal, 0 or -1/errno. On save failure keep the entry and its
  * announcement unchanged. A successful removal prevents new opens.
  */
@@ -45,10 +48,10 @@ void shared_index_finish_share(SharedIndex *index, const char *name, bool accept
 void shared_index_invalidate(SharedIndex *index, const char *name, uint64_t generation);
 int shared_index_change_fd(SharedIndex *index);
 bool shared_index_next_failure(SharedIndex *index, SharedFile *entry);
-/* Open a regular source without following its final symlink. Returns a
- * caller-owned fd or -1/errno.
+/* Before advertising, verify readability and that EOF agrees with size zero.
+ * Closes the source and returns 0 or -1/errno.
  */
-int shared_file_open(const char *path);
+int shared_file_probe(const char *path);
 /* Require online/announced state. Authorization and opening are atomic with
  * logout/unshare; fd remains usable afterward. Returns caller-owned fd or
  * -1/errno (ENODATA for an inactive share). Copy the generation before open

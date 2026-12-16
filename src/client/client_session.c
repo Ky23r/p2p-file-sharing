@@ -142,6 +142,36 @@ static enum request_result exchange_locked(ClientSession *client, const char *co
     return status == STATUS_OK ? REQUEST_OK : error_response_locked(client, command, status);
 }
 
+static enum request_result withdraw(ClientSession *client, const char *name)
+{
+    char token[FILE_NAME_TOKEN_CAP];
+    if (!protocol_encode_filename(name, token, sizeof(token)))
+        return REQUEST_REJECTED;
+    pthread_mutex_lock(&client->mutex);
+    enum request_result result = client->failed ? REQUEST_FAILED : REQUEST_OK;
+    if (client->logged_in) {
+        char request[FILE_NAME_TOKEN_CAP + sizeof(CMD_UNSHARE " " CRLF)];
+        snprintf(request, sizeof(request), CMD_UNSHARE " %s" CRLF, token);
+        result = exchange_locked(client, CMD_UNSHARE, request);
+        if (result == REQUEST_REJECTED)
+            fprintf(stderr, "Server rejected the withdrawal of %s. Retry with unshare.\n", name);
+    }
+    pthread_mutex_unlock(&client->mutex);
+    return result;
+}
+
+static enum request_result share_failed(ClientSession *client, const char *path, int error)
+{
+    fprintf(stderr, "Cannot share file: %s.\n", path == NULL ? "missing path" : strerror(error));
+    SharedFile missing;
+    if (path != NULL && error == ENOENT && shared_index_suspend_missing(client->index, path, &missing)) {
+        if (withdraw(client, missing.name) == REQUEST_FAILED)
+            return REQUEST_FAILED;
+        fprintf(stderr, "Share %s is pending. Restore the file and share it again.\n", missing.name);
+    }
+    return REQUEST_REJECTED;
+}
+
 /* Only the CLI changes catalog membership. Keep disk reads outside the
  * control lock so disconnect and source invalidations remain observable. */
 static enum request_result publish(ClientSession *client, const SharedFile *entry)
@@ -151,24 +181,8 @@ static enum request_result publish(ClientSession *client, const SharedFile *entr
         fprintf(stderr, "Share %s remains pending: invalid filename.\n", entry->name);
         return REQUEST_REJECTED;
     }
-    int source = shared_file_open(entry->path);
-    if (source < 0) {
-        fprintf(stderr, "Cannot share %s: %s.\n", entry->name, strerror(errno));
-        return REQUEST_REJECTED;
-    }
-    /* Some virtual files open successfully but fail on the first read.
-     * Probe a single byte before advertising. EOF is valid for empty files. */
-    unsigned char byte;
-    ssize_t count;
-    do {
-        count = read(source, &byte, 1);
-    } while (count < 0 && errno == EINTR);
-    int error = errno;
-    close(source);
-    if (count < 0) {
-        fprintf(stderr, "Cannot share %s: %s.\n", entry->name, strerror(error));
-        return REQUEST_REJECTED;
-    }
+    if (shared_file_probe(entry->path) != 0)
+        return share_failed(client, entry->path, errno);
     char request[FILE_NAME_TOKEN_CAP + 32];
     snprintf(request, sizeof(request), CMD_SHARE " %" PRIu32 " %s" CRLF, client->id, token);
     pthread_mutex_lock(&client->mutex);
@@ -358,10 +372,8 @@ enum request_result client_logout(ClientSession *client)
 enum request_result client_share(ClientSession *client, const char *path)
 {
     SharedFile entry;
-    if (path == NULL || shared_index_add(client->index, path, &entry) != 0) {
-        fprintf(stderr, "Cannot share file: %s.\n", path == NULL ? "missing path" : strerror(errno));
-        return REQUEST_REJECTED;
-    }
+    if (path == NULL || shared_index_add(client->index, path, &entry) != 0)
+        return share_failed(client, path, errno);
     pthread_mutex_lock(&client->mutex);
     bool online = client->logged_in;
     pthread_mutex_unlock(&client->mutex);
@@ -375,8 +387,7 @@ enum request_result client_share(ClientSession *client, const char *path)
 
 enum request_result client_unshare(ClientSession *client, const char *name)
 {
-    char token[FILE_NAME_TOKEN_CAP];
-    if (!protocol_encode_filename(name, token, sizeof(token))) {
+    if (!protocol_valid_filename(name)) {
         fputs("Invalid shared filename.\n", stderr);
         return REQUEST_REJECTED;
     }
@@ -384,18 +395,9 @@ enum request_result client_unshare(ClientSession *client, const char *name)
         fprintf(stderr, "Cannot save share removal: %s.\n", strerror(errno));
         return REQUEST_REJECTED;
     }
-    pthread_mutex_lock(&client->mutex);
-    enum request_result result = client->failed ? REQUEST_FAILED : REQUEST_OK;
-    if (client->logged_in) {
-        char request[FILE_NAME_TOKEN_CAP + sizeof(CMD_UNSHARE " " CRLF)];
-        snprintf(request, sizeof(request), CMD_UNSHARE " %s" CRLF, token);
-        result = exchange_locked(client, CMD_UNSHARE, request);
-        if (result == REQUEST_REJECTED)
-            fprintf(stderr, "Removed %s locally. Server rejected the withdrawal.\n", name);
-    }
+    enum request_result result = withdraw(client, name);
     if (result == REQUEST_OK)
         puts("Unshared");
-    pthread_mutex_unlock(&client->mutex);
     return result;
 }
 
