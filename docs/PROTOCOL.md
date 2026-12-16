@@ -172,10 +172,11 @@ this connection's endpoint. Different clients can share the same name.
 | `500` | The server cannot allocate a new listing. |
 | `200` | The server adds the filename to this connection's shares. |
 
-The client saves the local entry and probes the file before sending
-`SHARE`. An empty file passes the probe. It serves a new share after
-receiving `200`. Rejecting a repeat `SHARE` leaves any earlier
-publication in place while the control connection remains usable.
+The client saves the local entry and reads one byte before sending
+`SHARE`. The read must return EOF for a zero-byte file and one byte
+otherwise. It serves a new share after receiving `200`. Rejecting a repeat
+`SHARE` leaves any earlier publication in place while the control connection
+remains usable.
 The server does not check the file on the client's disk.
 
 <a name="report"></a>
@@ -211,9 +212,13 @@ shares.
 | `200` | This connection shares the filename. The server removes its listing. |
 | `200` | The client is logged in but this connection does not share the filename. There is nothing to remove from this connection. Other clients' listings stay available. |
 
-The client saves the local removal before sending `UNSHARE`. If the
-server rejects the request, the local removal still stands and the
-server may keep its listing until a successful withdrawal or disconnect.
+The CLI command `unshare NAME` removes the saved entry first. A retry
+of `share PATH` can also trigger `UNSHARE` if the client can resolve the
+parent directory and confirm that the exact advertised path is missing.
+In that case the client keeps the saved entry as `pending` for recovery.
+In both cases it stops serving new requests. If the server rejects the
+withdrawal, its listing may remain until a successful withdrawal, logout
+or disconnect.
 
 ### SEARCH — Find peers sharing a file
 
@@ -273,12 +278,13 @@ in the response column.
 | `409` | The request is valid, but the supplied ID differs from the uploader's ID. The peer checks this before looking up the file, even when it is logged out. |
 | `404` | There is no active local share for that name. This includes a pending or withdrawn share and a logged-out uploader. An open error of `ENODATA` also returns this code without changing share state. |
 | `404` | The uploader cannot open the shared file as a readable regular file. Missing files, invalid paths, final symlinks, access denials and non-regular files fall here when the source check returns `ENOENT`, `ENOTDIR`, `ELOOP`, `EINVAL`, `EACCES` or `EPERM`. If the failing share still matches the current publication, the uploader marks it pending and queues an owner `REPORT`. |
-| `503` | The source cannot be opened or checked for another reason, the uploader cannot start its file watch, or it cannot obtain a nonnegative initial size. The share stays active. |
-| `200` followed by file frames | The uploader opened the file, started the watch and obtained the initial size. It starts streaming the file. |
+| `503` | The source cannot be opened or checked for another reason, or the uploader cannot start its file watch, initialize its local digest or obtain a nonnegative initial size. The share stays active. |
+| `200` followed by file frames | The uploader opened the file, started the watch, initialized the digest and obtained the initial size. It starts streaming the file. |
 
 For any error code, the uploader attempts to send the code and closes
-the socket. It sends an owner `REPORT` separately on the control
-connection, without delaying the `404` reply.
+the socket. When a source failure invalidates a share, the owner sends
+`REPORT` separately over the control connection. The `404` reply does
+not wait for the report.
 
 The uploader opens the file currently at the saved path. While a `SHARE`
 for that filename is awaiting a response, `GET` waits and then checks
@@ -298,15 +304,23 @@ The tags `<data>` and `<end>` are literal and case-sensitive.
 
 `length` is unsigned decimal. Payload can contain any byte. There is no
 separator after a payload, total size field, checksum or acknowledgment.
-The uploader reads at most the initial file size and puts its last block
-in the final frame. Frame boundaries can vary with short reads.
+The uploader sends at most the initial file size and puts its last block
+in the final frame. Frame boundaries can vary with short reads. A source
+with an initial size of zero must return EOF on a one-byte read.
+
+Before `<end>` the uploader compares the SHA-256 digest of the payload
+bytes, including the buffered last block, with a second pass over the
+same open file. Both digests stay local. A slow second pass can exceed
+the receiver's 30-second read timeout. Keep the source stable during
+the transfer. These checks do not provide an atomic snapshot.
 
 After `200`, failures close the stream without a second status. A source
-read error invalidates the local share. If the final checks run,
-premature source EOF, a pending `inotify` event, or a change in size,
-mtime or ctime also invalidates it. Failure to read final metadata,
-check the watch or write to the socket aborts the transfer without
-invalidating the share. An invalidated share stays in the local catalog
+read error, early EOF or data from an apparently empty source invalidates
+the local share. A digest mismatch, pending `inotify` event or change in
+size, mtime or ctime detected during final checks also invalidates it.
+Failure to compute a digest, read final metadata, check the watch or
+write to the socket aborts the transfer without invalidating the share.
+An invalidated share stays in the local catalog
 as pending. The uploader queues an owner `REPORT` while connected. An
 older transfer cannot invalidate a newer publication of the same name.
 
@@ -316,6 +330,9 @@ older transfer cannot invalidate a newer publication of the same name.
   the selected endpoint has a different owner ID, and `400` or `503` is
   a transfer failure. An unexpected status, invalid frame, or EOF or
   timeout before the entire final payload also fails the download.
+- Before connecting, the downloader rejects destinations matching its
+  configuration, catalog or catalog lock path, even if the file is missing.
+  The same basename in a different directory is allowed.
 - The client writes to a temporary file and publishes it under the
   requested name after receiving the complete final payload and syncing
   the file. It does not wait for EOF. An existing destination is preserved.

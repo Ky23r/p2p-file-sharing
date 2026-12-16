@@ -172,8 +172,9 @@ cùng tên.
 | `500` | Server không cấp phát được mục chia sẻ mới. |
 | `200` | Server đã thêm tên file vào danh sách chia sẻ của kết nối này. |
 
-Client lưu mục vào danh mục local và đọc thử file trước khi gửi `SHARE`.
-File rỗng vẫn hợp lệ. Client chỉ phục vụ tải từ mục mới sau khi nhận
+Client lưu mục vào danh mục local và đọc thử một byte trước khi gửi
+`SHARE`. File có kích thước 0 phải trả EOF ngay. Với kích thước lớn
+hơn 0, client phải đọc được một byte. Mục mới chỉ phục vụ tải sau khi nhận
 `200`. Khi kết nối control còn hoạt động, việc server từ chối gửi lại
 `SHARE` không tự gỡ mục đã chia sẻ trước đó. Server không kiểm tra file
 trên máy client.
@@ -211,9 +212,13 @@ nối gửi request.
 | `200` | Kết nối này có chia sẻ đúng tên file. Server gỡ mục của kết nối này. |
 | `200` | Client đã đăng nhập nhưng kết nối này không chia sẻ tên file đó. Server không có mục nào để gỡ trên kết nối này. Các mục chia sẻ của client khác được giữ nguyên. |
 
-Client lưu việc xóa mục trong danh mục local trước khi gửi `UNSHARE`.
-Nếu server từ chối request, mục local vẫn bị xóa. Mục trên server có
-thể còn đến khi gỡ thành công hoặc ngắt kết nối.
+Lệnh `unshare NAME` trên CLI xóa mục đã lưu trước khi gửi `UNSHARE`.
+Khi người dùng chạy lại `share PATH`, client cũng gửi `UNSHARE` nếu
+phân giải được thư mục cha và xác nhận đúng đường dẫn đang chia sẻ
+đã mất. Khi đó client giữ mục đã lưu ở trạng thái `pending` để khôi phục.
+Trong cả hai trường hợp, client ngừng phục vụ yêu cầu tải mới. Nếu
+server từ chối gỡ, mục trên server có thể còn đến khi gỡ thành công,
+đăng xuất hoặc ngắt kết nối.
 
 ### SEARCH — Tìm client đang chia sẻ file
 
@@ -273,12 +278,12 @@ chọn mã phản hồi. Bên tải nhận mã số ghi trong cột **Response**
 | `409` | Request hợp lệ nhưng ID gửi lên khác ID của bên gửi file. Peer kiểm tra ID trước khi tra tên file, kể cả khi bên gửi chưa đăng nhập. |
 | `404` | Tên file không có mục chia sẻ local đang hoạt động. Điều này bao gồm mục còn chờ chia sẻ, mục đã bị gỡ và trường hợp bên gửi chưa đăng nhập. Thao tác mở file trả `ENODATA` cũng trả mã này và giữ nguyên trạng thái chia sẻ. |
 | `404` | Peer không mở được file đã chia sẻ dưới dạng file thường có thể đọc. File bị mất, đường dẫn sai, thành phần cuối là symlink, bị từ chối truy cập hoặc nguồn không phải file thường thuộc trường hợp này nếu bước mở hoặc kiểm tra trả `ENOENT`, `ENOTDIR`, `ELOOP`, `EINVAL`, `EACCES` hoặc `EPERM`. Nếu mục gặp lỗi vẫn khớp với lần chia sẻ hiện tại, peer chuyển mục về trạng thái chờ và xếp `REPORT` của chủ file để gửi. |
-| `503` | Không mở hoặc kiểm tra được file vì lý do khác, không tạo được bộ theo dõi file, hoặc không lấy được kích thước ban đầu không âm. Mục chia sẻ vẫn hoạt động. |
-| `200` rồi đến các frame dữ liệu | Bên gửi đã mở file, tạo bộ theo dõi và lấy được kích thước ban đầu. Peer bắt đầu truyền file. |
+| `503` | Không mở hoặc kiểm tra được file vì lý do khác, không tạo được bộ theo dõi file, không khởi tạo được phép băm cục bộ hoặc không lấy được kích thước ban đầu không âm. Mục chia sẻ vẫn hoạt động. |
+| `200` rồi đến các frame dữ liệu | Bên gửi đã mở file, tạo bộ theo dõi, khởi tạo phép băm và lấy được kích thước ban đầu. Peer bắt đầu truyền file. |
 
-Với các mã lỗi, bên gửi cố gửi mã rồi đóng socket. Chủ file gửi
-`REPORT` riêng qua kết nối control. Response `404` không chờ báo cáo
-hoàn tất.
+Với các mã lỗi, bên gửi cố gửi mã rồi đóng socket. Khi lỗi nguồn làm
+mục chia sẻ chuyển về trạng thái chờ, chủ file gửi `REPORT` riêng qua
+kết nối control. Response `404` không chờ báo cáo hoàn tất.
 
 Bên gửi mở file hiện tại ở đường dẫn đã lưu. Nếu `SHARE` cho tên file
 đó đang chờ response, `GET` đợi rồi kiểm tra lại trạng thái chia sẻ.
@@ -300,15 +305,23 @@ văn và phân biệt hoa thường.
 
 `length` là số thập phân không dấu. Payload có thể chứa bất kỳ byte
 nào. Không có ký tự phân cách sau payload, trường tổng kích thước,
-checksum hay ACK. Bên gửi đọc tối đa kích thước ban đầu của file và
+checksum hay ACK. Bên gửi truyền tối đa kích thước ban đầu của file và
 đưa các byte cuối vào frame cuối. Kích thước mỗi frame có thể thay đổi
-khi lần đọc trả về ít byte hơn số byte yêu cầu.
+khi lần đọc trả về ít byte hơn số byte yêu cầu. Với kích thước ban đầu
+bằng 0, thao tác đọc thử một byte phải trả EOF.
 
-Sau `200`, nếu lỗi thì đóng socket và không gửi thêm mã. Lỗi đọc file
-nguồn làm mục chia sẻ trở về trạng thái chờ. Nếu thực hiện được bước
-kiểm tra cuối, EOF trước kích thước ban đầu, sự kiện `inotify` đang
-chờ hoặc thay đổi kích thước, mtime hay ctime cũng có kết quả đó.
-Nếu đọc metadata cuối, kiểm tra bộ theo dõi hoặc ghi socket thất bại,
+Trước `<end>`, bên gửi tính SHA-256 của dữ liệu truyền, kể cả khối cuối
+đang giữ trong bộ đệm, rồi so với SHA-256 tính khi đọc lại cùng file
+đang mở. Cả hai giá trị chỉ dùng cục bộ. Lượt đọc lại chậm có thể vượt
+thời gian chờ đọc 30 giây của bên tải. Cần giữ nguồn ổn định trong lúc
+truyền vì các bước này không tạo ảnh chụp nguyên tử của file.
+
+Sau `200`, nếu lỗi thì đóng socket và không gửi thêm mã. Lỗi đọc nguồn,
+EOF quá sớm hoặc đọc được dữ liệu từ file có kích thước 0 làm mục
+chia sẻ trở về trạng thái chờ. Kết quả băm khác nhau, sự kiện `inotify`
+đang chờ hoặc thay đổi kích thước, mtime hay ctime phát hiện ở bước
+kiểm tra cuối cũng có kết quả đó. Nếu thao tác tính giá trị băm,
+đọc metadata cuối, kiểm tra bộ theo dõi hoặc ghi socket thất bại,
 bên gửi dừng truyền và giữ mục chia sẻ. Mục chuyển về trạng thái chờ
 vẫn nằm trong danh mục local. Bên gửi xếp `REPORT` của chủ file để gửi
 khi còn kết nối. Lượt truyền cũ không thể hủy lần chia sẻ mới hơn cho
@@ -320,6 +333,9 @@ cùng tên.
   biết endpoint đã chọn có ID chủ khác, còn `400` hoặc `503` là lỗi
   truyền. Mã ngoài dự kiến, frame sai, EOF hoặc timeout trước khi đủ
   payload của frame cuối đều làm tải thất bại.
+- Trước khi kết nối peer, bên tải từ chối đích trùng đường dẫn file
+  cấu hình, danh mục hoặc file khóa của danh mục, kể cả khi file đã mất.
+  Tên giống nhau trong thư mục khác vẫn được phép.
 - Client ghi vào file tạm và lưu dưới tên yêu cầu sau khi nhận đủ
   payload của frame cuối và đồng bộ file. Client không chờ EOF. Nếu
   file đích đã tồn tại, client giữ nguyên file đó. Khi lỗi hoặc hủy

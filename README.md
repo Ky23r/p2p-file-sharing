@@ -57,6 +57,10 @@ network. Control traffic, including login credentials, is sent in plaintext.
 
 Both programs accept `--help`. Create download directories and the parent
 directories for custom storage paths before starting the programs.
+The server needs read and write access to an existing service log so it
+can check the last line before appending. Keep the client's catalog and
+its `.lock` file in place while the client runs. The client loads the
+catalog at startup and uses its in-memory list on subsequent logins.
 
 ## Client commands
 
@@ -92,6 +96,10 @@ ID against `<owner-id>` in `GET <owner-id> <filename>` and opens the file
 currently at the shared path. An interrupted transfer leaves the destination
 untouched.
 
+Share stable regular files. Before the final frame, the uploader reads
+the open file a second time and compares SHA-256 digests locally. This
+adds a full read per successful transfer. No digest travels over TCP.
+
 When the peer connection or transfer fails, the downloader attempts
 `REPORT <owner-id> <filename>` if its control session is usable. The server
 logs a report about another peer and keeps that peer's listing. A report
@@ -100,7 +108,8 @@ its source has become unavailable or changed during an upload, it can mark
 the entry `pending` and report the failure. The owner can restore the file
 and run `share PATH` again. `unshare NAME` removes the saved entry.
 Local file and resource errors and cancellation do not trigger reports.
-The client reserves its catalog path at startup.
+Downloads cannot use the paths of the ID file, catalog or catalog lock,
+even if one disappears. A separate download directory allows those names.
 
 ## Project structure
 
