@@ -115,6 +115,13 @@ class Server:
         self.stderr.seek(0)
         return self.stderr.read().decode("utf-8", "replace")
 
+    def assert_log_warning(self):
+        warnings = self.errors().splitlines()
+        if len(warnings) != 1 or not warnings[0].lower().startswith("service log"):
+            raise AssertionError(f"Expected one service log warning, got {warnings!r}")
+        self.stderr.seek(0)
+        self.stderr.truncate()
+
     def stop(self, signum=signal.SIGTERM):
         if self.stderr.closed:
             return
@@ -474,6 +481,7 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(client.command("REGISTER alice " + PASSWORD), b"500")
             self.assertEqual(client.command("LOGIN alice " + PASSWORD), b"401")
             self.assertEqual(server.accounts.read_bytes(), b"")
+            server.assert_log_warning()  # The file size limit applies to the log too.
 
     def test_over_128_simultaneous_connections(self):
         server = self.start()

@@ -2,10 +2,13 @@
 #define P2P_SERVICE_LOG_H
 
 #include <pthread.h>
+#include <stdbool.h>
 
 typedef struct {
     pthread_mutex_t mutex;
     int fd;
+    bool partial_line;
+    bool write_failed;
 } service_log;
 
 /* Append-only, mode 0600 regular file owned by this user. init/destroy run

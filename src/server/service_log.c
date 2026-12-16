@@ -17,7 +17,9 @@ int service_log_init(service_log *log, const char *path)
         errno = error;
         return -1;
     }
-    log->fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    log->partial_line = false;
+    log->write_failed = false;
+    log->fd = open(path, O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
     if (log->fd < 0)
         goto fail;
     struct stat info;
@@ -29,6 +31,18 @@ int service_log_init(service_log *log, const char *path)
     }
     if (fchmod(log->fd, 0600) != 0)
         goto close_file;
+    /* A previous server may have stopped while the log volume was full.
+     * Defer the separator until the first write, after startup validation. */
+    if (info.st_size > 0) {
+        char last;
+        ssize_t n;
+        do {
+            n = pread(log->fd, &last, 1, info.st_size - 1);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0)
+            goto close_file;
+        log->partial_line = n == 1 && last != '\n';
+    }
     return 0;
 
 close_file:
@@ -71,16 +85,29 @@ void service_log_write(service_log *log, const char *format, ...)
     size_t used = prefix + (size_t)length;
     line[used++] = '\n';
     pthread_mutex_lock(&log->mutex);
+    int warning = 0;
     size_t sent = 0;
     while (sent < used) {
-        ssize_t n = write(log->fd, line + sent, used - sent);
+        /* Finish a truncated record before appending another timestamp. */
+        ssize_t n = log->partial_line ? write(log->fd, "\n", 1) : write(log->fd, line + sent, used - sent);
         if (n < 0 && errno == EINTR)
             continue;
-        if (n <= 0)
+        if (n <= 0) {
+            if (!log->write_failed)
+                warning = n < 0 ? errno : EIO;
+            if (sent > 0)
+                log->partial_line = true;
             break;
-        sent += (size_t)n;
+        }
+        if (log->partial_line)
+            log->partial_line = false;
+        else
+            sent += (size_t)n;
     }
+    log->write_failed = sent < used;
     pthread_mutex_unlock(&log->mutex);
+    if (warning != 0)
+        fprintf(stderr, "Service log write failed: %s\n", strerror(warning));
     free(line);
     errno = saved;
 }

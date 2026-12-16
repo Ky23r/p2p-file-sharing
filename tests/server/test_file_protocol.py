@@ -3,6 +3,8 @@
 import concurrent.futures
 from pathlib import Path
 import re
+import resource
+import signal
 import socket
 import stat
 import struct
@@ -252,6 +254,48 @@ class FileProtocolTests(unittest.TestCase):
         self.addCleanup(self.server.stop)
         self.server.stop()
         self.assertTrue(path.read_bytes().startswith(original))
+
+    def test_log_recovers_after_partial_write(self):
+        def ignore_file_limit_signal():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+
+        self.server.stop()
+        self.server = Server(self.directory, preexec_fn=ignore_file_limit_signal)
+        self.addCleanup(self.server.stop)
+        owner = self.peer(20, 9020)
+        viewer = self.peer(10, 9010)
+        log = self.directory / "accounts.db.log"
+        pid = self.server.process.pid
+        limits = resource.prlimit(pid, resource.RLIMIT_FSIZE)
+        # Allow only the first seven bytes of the next request's timestamp.
+        limit = log.stat().st_size + 7
+        resource.prlimit(pid, resource.RLIMIT_FSIZE, (limit, limits[1]))
+        try:
+            self.assertEqual(owner.command("SHARE 20 during.bin"), b"200")
+            self.assertEqual(self.search(viewer, "during.bin"), [[b"20", b"127.0.0.1", b"9020"]])
+            self.assertEqual(log.stat().st_size, limit)
+            self.assertFalse(log.read_bytes().endswith(b"\n"))
+        finally:
+            resource.prlimit(pid, resource.RLIMIT_FSIZE, limits)
+
+        self.assertEqual(owner.command("SHARE 20 after.bin"), b"200")
+        self.assertRegex(log.read_text().splitlines()[-1],
+                         r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ REQUEST .* "
+                         r"command=SHARE result=200 client_id=20 filename=after\.bin$")
+        self.server.assert_log_warning()
+
+    def test_restart_separates_incomplete_log_from_start_record(self):
+        self.server.stop()
+        log = self.directory / "accounts.db.log"
+        with log.open("ab") as output:
+            output.write(b"2026-12")
+        before = log.read_bytes()
+        restarted = Server(self.directory)
+        self.addCleanup(restarted.stop)
+        restarted.stop()
+        self.assertTrue(log.read_bytes().startswith(before + b"\n"))
+        self.assertRegex(log.read_text().splitlines()[-2],
+                         r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ START ")
 
     def test_custom_log_and_unsafe_log_paths(self):
         custom = self.directory / "custom.log"
