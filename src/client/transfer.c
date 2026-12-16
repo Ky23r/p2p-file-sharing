@@ -80,15 +80,46 @@ static enum download_result receive_payload(net_reader *reader, int output, size
     return DOWNLOAD_OK;
 }
 
-enum download_result download_file(const FileSearchResult *result, const char *name, const char *directory,
-                                   ClientSignals *signals)
+/* A missing state file has no inode to compare. Match its basename and
+ * parent directory against the directory fd used for the final link. */
+static int check_reserved_path(int folder, const char *name, const char *path, bool catalog)
+{
+    const char *slash = strrchr(path, '/');
+    const char *base = slash == NULL ? path : slash + 1;
+    size_t length = strlen(base);
+    bool lock = catalog && strncmp(name, base, length) == 0 && strcmp(name + length, ".lock") == 0;
+    if (!lock && strcmp(name, base) != 0)
+        return 0;
+
+    char parent[FILE_PATH_CAP] = ".";
+    if (slash != NULL) {
+        size_t prefix = (size_t)(base - path);
+        if (prefix >= sizeof(parent)) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        memcpy(parent, path, prefix);
+        parent[prefix] = '\0';
+    }
+    struct stat state, destination;
+    if (stat(parent, &state) != 0 || fstat(folder, &destination) != 0)
+        return -1;
+    if (state.st_dev == destination.st_dev && state.st_ino == destination.st_ino) {
+        errno = EEXIST;
+        return -1;
+    }
+    return 0;
+}
+
+enum download_result download_file(const FileSearchResult *result, const char *name,
+                                   const DownloadPaths *paths, ClientSignals *signals)
 {
     char token[FILE_NAME_TOKEN_CAP];
     if (!protocol_encode_filename(name, token, sizeof(token))) {
         errno = EINVAL;
         return DOWNLOAD_LOCAL_ERROR;
     }
-    int folder = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int folder = open(paths->directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (folder < 0)
         return DOWNLOAD_LOCAL_ERROR;
     enum download_result result_code = DOWNLOAD_LOCAL_ERROR;
@@ -96,6 +127,9 @@ enum download_result download_file(const FileSearchResult *result, const char *n
     char *header = NULL;
     size_t capacity = 0;
     char temporary[DOWNLOAD_TEMP_NAME_CAP] = "";
+    if (check_reserved_path(folder, name, paths->config, false) != 0 ||
+        check_reserved_path(folder, name, paths->index, true) != 0)
+        goto finish;
     struct stat existing;
     if (fstatat(folder, name, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
         errno = EEXIST;

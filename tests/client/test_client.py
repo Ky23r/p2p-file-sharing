@@ -23,7 +23,7 @@ def free_port():
 
 
 class Client:
-    def __init__(self, directory, server_port, identity=1):
+    def __init__(self, directory, server_port, identity=1, *options):
         self.directory = Path(directory)
         self.directory.mkdir(exist_ok=True)
         if identity is not None:
@@ -32,7 +32,7 @@ class Client:
         self.lines = queue.Queue()
         self.stderr = tempfile.TemporaryFile()
         self.process = subprocess.Popen(
-            [str(BINARY), "--port", str(server_port), "--peer-port", str(self.peer_port)],
+            [str(BINARY), "--port", str(server_port), "--peer-port", str(self.peer_port), *options],
             cwd=self.directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=self.stderr, text=True, bufsize=1)
         self.thread = threading.Thread(target=self._read, daemon=True)

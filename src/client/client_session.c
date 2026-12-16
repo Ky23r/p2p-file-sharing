@@ -31,7 +31,7 @@ struct ClientSession {
     bool logged_in;
     uint32_t id;
     SharedIndex *index;
-    const char *downloads;
+    const DownloadPaths *downloads;
     ClientSignals *signals;
     size_t result_count;
     size_t result_capacity;
@@ -243,7 +243,7 @@ static void *monitor_control(void *argument)
 }
 
 ClientSession *client_session_start(int fd, uint32_t id, uint16_t port,
-                                    SharedIndex *index, const char *downloads, ClientSignals *signals)
+                                    SharedIndex *index, const DownloadPaths *downloads, ClientSignals *signals)
 {
     if (net_enable_keepalive(fd) != 0)
         return NULL;

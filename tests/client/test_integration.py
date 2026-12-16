@@ -28,8 +28,8 @@ class ClientServerIntegrationTests(unittest.TestCase):
         self.viewer = self.client("viewer", 10)
         self.viewer.login()
 
-    def client(self, name, identity):
-        client = Client(self.directory / name, self.server.port, identity)
+    def client(self, name, identity, *options):
+        client = Client(self.directory / name, self.server.port, identity, *options)
         self.addCleanup(client.close)
         return client
 
@@ -111,6 +111,47 @@ class ClientServerIntegrationTests(unittest.TestCase):
         self.viewer.expect("Shared")
         self.assertEqual(catalog.read_text(), f"{local.name.encode().hex()}\t{str(local).encode().hex()}\n")
         self.assertEqual(source.read_bytes(), b"important user document\n")
+
+    def test_download_cannot_claim_missing_client_state(self):
+        (self.owner.directory / "public").mkdir()
+        defaults = ("index.txt", "config.txt", "index.txt.lock")
+        for identity, name in enumerate(defaults + ("files.db", "device.id", "files.db.lock"), 30):
+            with self.subTest(name=name):
+                directory = self.directory / f"viewer-{identity}"
+                if name in defaults:
+                    viewer = self.client(directory.name, identity)
+                else:
+                    directory.mkdir()
+                    (directory / "device.id").write_text(f"{identity}\n")
+                    viewer = self.client(directory.name, None, "--config", "./device.id", "--index", "./files.db")
+                viewer.login()
+                self.share("public/" + name, b"77\n")
+                self.assertEqual(self.search(viewer, name), [self.expected_row(name)])
+                target = directory / name
+                target.unlink()  # The client already loaded its config and catalog.
+                viewer.send("download 1\nlogout")
+                viewer.expect("Logged out")
+                self.assertIn(f"Download {name}: local file error", viewer.errors())
+                self.assertFalse(target.exists())
+                self.assertEqual(list(directory.glob(".p2p-download-*")), [])
+        self.assertNotIn("command=REPORT", self.server.accounts.with_suffix(".db.log").read_text())
+
+    def test_download_allows_client_state_names_in_another_directory(self):
+        (self.owner.directory / "public").mkdir()
+        inbox = self.directory / "separate" / "inbox"
+        inbox.mkdir(parents=True)
+        viewer = self.client("separate", 30, "--downloads", "inbox")
+        viewer.login()
+        for name in ("index.txt", "config.txt", "index.txt.lock"):
+            with self.subTest(name=name):
+                state = viewer.directory / name
+                before = state.read_bytes()
+                self.share("public/" + name, b"team document\n")
+                self.assertEqual(self.search(viewer, name), [self.expected_row(name)])
+                viewer.send("download 1")
+                viewer.expect("Downloaded " + name)
+                self.assertEqual((inbox / name).read_bytes(), b"team document\n")
+                self.assertEqual(state.read_bytes(), before)
 
     def test_logout_disconnect_and_restart_republish_catalog(self):
         name, contents = "lifecycle.bin", b"persistent local share\x00\n"

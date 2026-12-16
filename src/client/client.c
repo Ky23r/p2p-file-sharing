@@ -378,7 +378,8 @@ int main(int argc, char **argv)
         perror("Starting peer workers");
         goto cleanup;
     }
-    server = client_session_start(fd, id, options.peer_port, index, options.downloads, signals);
+    const DownloadPaths downloads = {options.downloads, options.config, options.index};
+    server = client_session_start(fd, id, options.peer_port, index, &downloads, signals);
     if (server == NULL) {
         if (errno != EPROTO)
             perror("Starting control session");

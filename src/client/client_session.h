@@ -2,6 +2,7 @@
 #define P2P_CLIENT_SESSION_H
 
 #include "shared_index.h"
+#include "transfer.h"
 
 enum request_result { REQUEST_FAILED = -1, REQUEST_REJECTED, REQUEST_OK };
 typedef struct ClientSession ClientSession;
@@ -19,7 +20,7 @@ typedef struct ClientSession ClientSession;
  * exchange has already printed a diagnostic. The caller owns the fd.
  */
 ClientSession *client_session_start(int fd, uint32_t id, uint16_t port,
-                                    SharedIndex *index, const char *downloads, ClientSignals *signals);
+                                    SharedIndex *index, const DownloadPaths *downloads, ClientSignals *signals);
 /* Shut down (but do not close) fd, revoke serving/results, join the monitor,
  * and free the session. NULL is safe. Other borrowed resources remain owned by
  * the caller; destroy the index/signals only after all users have stopped.

@@ -88,19 +88,20 @@ int main(void)
     snprintf(downloads, sizeof(downloads), "%s/downloads", directory);
     snprintf(destination, sizeof(destination), "%s/%s", downloads, name);
     assert(mkdir(downloads, 0700) == 0);
+    const DownloadPaths paths = {downloads, "config.txt", catalog};
     FileSearchResult result = {.client_id = 7, .ip = "127.0.0.1",
                                .port = ntohs(address.sin_port)};
     result.client_id = 8;
-    assert(download_file(&result, name, downloads, NULL) == DOWNLOAD_STALE);
+    assert(download_file(&result, name, &paths, NULL) == DOWNLOAD_STALE);
     assert(access(destination, F_OK) < 0 && errno == ENOENT);
     result.client_id = 7;
-    assert(download_file(&result, name, downloads, NULL) == DOWNLOAD_OK);
+    assert(download_file(&result, name, &paths, NULL) == DOWNLOAD_OK);
     struct stat downloaded;
     assert(stat(destination, &downloaded) == 0 && (downloaded.st_mode & 0777) == 0600);
     fd = open(destination, O_RDONLY);
     assert(fd >= 0 && read(fd, body, sizeof(body)) == 4 && memcmp(body, "x\0\ny", 4) == 0);
     close(fd);
-    assert(download_file(&result, name, downloads, NULL) == DOWNLOAD_LOCAL_ERROR && errno == EEXIST);
+    assert(download_file(&result, name, &paths, NULL) == DOWNLOAD_LOCAL_ERROR && errno == EEXIST);
     assert(unlink(destination) == 0);
     fd = open(source, O_WRONLY | O_TRUNC);
     assert(fd >= 0 && write(fd, "new", 3) == 3);
@@ -109,7 +110,7 @@ int main(void)
     shared_index_finish_share(index, name, true);
     shared_index_invalidate(index, name, generation); /* Old worker finally returned. */
     assert(!shared_index_next_failure(index, &entry));
-    assert(download_file(&result, name, downloads, NULL) == DOWNLOAD_OK);
+    assert(download_file(&result, name, &paths, NULL) == DOWNLOAD_OK);
     fd = open(destination, O_RDONLY);
     assert(fd >= 0 && read(fd, body, sizeof(body)) == 3 && memcmp(body, "new", 3) == 0);
     close(fd);
