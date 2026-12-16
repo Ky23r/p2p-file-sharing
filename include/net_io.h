@@ -14,7 +14,7 @@ typedef struct {
 } net_reader;
 
 enum net_line_result {
-    NET_LINE_ERROR = -1,       /* errno from recv, or EINVAL */
+    NET_LINE_ERROR = -1,       /* receive, buffer allocation, or size overflow error */
     NET_LINE_INVALID = -2,    /* bare LF; next line can still be read */
     NET_LINE_TRUNCATED = -3,  /* EOF during a line */
     NET_LINE_TOO_LONG = -4,   /* line limit exceeded; close the stream */

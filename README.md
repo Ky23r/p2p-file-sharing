@@ -12,8 +12,9 @@ Run `make test` for the C checks and Python TCP integration tests.
 Build and restart the server and all peers together. You can keep existing
 accounts, ID files, catalogs and downloads. The server prints `READY` in
 its terminal once it is listening. This is a local startup message.
-On Ubuntu the uploader uses `inotify` and `/proc/self/fd` to watch a local
-file while it is being read. A failed watch setup returns `503`.
+On Ubuntu the uploader uses `inotify` and `/proc/self/fd` to watch an open
+file. If it cannot start the watch for a `GET`, it returns `503` and closes
+the peer connection.
 
 Start the server in its own terminal.
 
@@ -63,7 +64,7 @@ directories for custom storage paths before starting the programs.
 | --- | --- |
 | `register USER` | Create an account. |
 | `login USER` | Log in and publish readable saved shares. |
-| `logout` | Release the active client ID and its advertisements. |
+| `logout` | Release the active client ID and remove its shared-file listings from the server. |
 | `share PATH` | Save a local file in the catalog and advertise it when logged in. |
 | `unshare NAME` | Remove a filename from the catalog and withdraw its advertisement. |
 | `shares` | List catalog entries as `shared` or `pending`. |
@@ -76,25 +77,30 @@ Commands use lowercase. `register` and `login` prompt for a password with
 terminal echo disabled. In a script, put the password on the next line.
 File arguments can contain spaces and use the remainder of the command line.
 
-Register and log in on each client. Share a readable file with `share PATH`
-on one client. On the other, use `search NAME` with the file's basename,
+Register an account, then log in on each client. Clients with different IDs
+can use the same account. Share a readable file with `share PATH` on one
+client. On the other, use `search NAME` with the file's exact basename,
 then `download NUMBER` with the number shown for the desired peer. Search
-displays `Found <count>` before the numbered results. A completed download
-is saved under the requested filename in the download directory.
+excludes the requesting client and displays `Found <count>` before the
+numbered results. A completed download is saved under the requested
+filename in the download directory if that name is still available.
 
 The client sends `HELLO <id> <port>` at startup and reannounces readable
 files after login with `SHARE <id> <filename>`. A search returns the ID,
-IPv4 address and port of each matching peer. Downloads use
-`GET <owner-id> <filename>` to check the selected peer even if a port has changed hands.
-The peer opens the current file when it receives the request. An interrupted
-transfer leaves the destination untouched.
+IPv4 address and port of each matching peer. The selected peer checks its
+ID against `<owner-id>` in `GET <owner-id> <filename>` and opens the file
+currently at the shared path. An interrupted transfer leaves the destination
+untouched.
 
-If a download fails, the downloader sends `REPORT <owner-id> <filename>`.
-The server logs this observation. Only the owner's own report withdraws a
-source that disappeared or changed during upload. The local entry stays
-`pending` so the owner can restore the file and run `share PATH` again.
-`unshare NAME` removes the saved entry. Local disk errors and cancellation
-do not trigger reports. The catalog path is reserved at startup.
+When the peer connection or transfer fails, the downloader attempts
+`REPORT <owner-id> <filename>` if its control session is usable. The server
+logs a report about another peer and keeps that peer's listing. A report
+from the owner removes the owner's listing. If the uploader detects that
+its source has become unavailable or changed during an upload, it can mark
+the entry `pending` and report the failure. The owner can restore the file
+and run `share PATH` again. `unshare NAME` removes the saved entry.
+Local file and resource errors and cancellation do not trigger reports.
+The client reserves its catalog path at startup.
 
 ## Project structure
 
@@ -105,6 +111,7 @@ do not trigger reports. The catalog path is reserved at startup.
 | `src/common/`, `include/` | Shared protocol parsing and buffered TCP I/O |
 | `data/server/` | Default account and log location |
 | `docs/` | Protocol, error handling, and task assignments |
+| `tests/` | Client and server test suites |
 | `Makefile` | Builds `server` and `client` |
 
 ## Documentation

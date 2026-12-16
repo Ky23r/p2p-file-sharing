@@ -2,298 +2,334 @@
 
 [English](PROTOCOL.md)
 
-## Kiến trúc
+Server quản lý tài khoản, phiên đăng nhập và chỉ mục file chia sẻ qua
+kết nối control dùng TCP/IPv4. Hai client truyền file trực tiếp qua một
+kết nối peer riêng. Địa chỉ control mặc định là `127.0.0.1:9000` và cổng
+peer mặc định là `9001`. Server và peer không gửi lời chào khi kết nối
+thành công. Dữ liệu control được gửi dưới dạng plaintext.
 
-Server quản lý tài khoản, phiên đăng nhập và chỉ mục file chia sẻ trong bộ
-nhớ. Chỉ mục lưu ID, địa chỉ IPv4, cổng nhận yêu cầu tải file và tên các
-file mà mỗi client đang chia sẻ.
-
-Ứng dụng dùng TCP qua IPv4 cho hai loại kết nối.
-
-- **Control connection** là kết nối giữa client và server để đăng nhập,
-  đăng ký chia sẻ và tìm file.
-- **Peer connection** là kết nối trực tiếp giữa hai client để gửi yêu cầu
-  tải và truyền dữ liệu file.
+Mỗi endpoint trong chỉ mục của server gồm ID client, địa chỉ IPv4 mà
+server thấy trên kết nối control và cổng peer mà client khai báo.
 
 ## Định dạng thông điệp
 
-- Mỗi dòng kết thúc bằng CRLF (`\r\n`). Tên lệnh và các đối số cách nhau
-  đúng một dấu cách ASCII. Tên lệnh không phân biệt hoa thường.
-- Server xử lý lệnh theo thứ tự nhận. Tính cả CRLF, mỗi dòng dài tối đa
-  65.537 byte trên control connection và 782 byte trên peer connection.
-  Khi trao đổi dữ liệu, mỗi lần đọc hoặc ghi chờ tối đa 30 giây. Trong lúc
-  chờ client gửi lệnh mới, server dùng TCP keepalive để phát hiện mất kết
-  nối. Gói thăm dò đầu tiên được gửi sau 60 giây không có lưu lượng. Các
-  gói cách nhau 10 giây, tối đa ba gói không có phản hồi. Nếu kết nối đóng
-  giữa dòng, bên nhận bỏ phần còn dở.
-- Username phân biệt hoa thường, có ít nhất một ký tự và chỉ gồm chữ cái
-  ASCII, chữ số và dấu gạch dưới. Mật khẩu có ít nhất tám ký tự ASCII
-  hiển thị được và không chứa dấu cách. Thông tin đăng nhập được gửi dưới
-  dạng plaintext trên control connection. Chỉ dùng ứng dụng trong mạng tin cậy.
-- ID client và cổng được ghi bằng số thập phân không dấu. ID nằm trong
-  khoảng từ 0 đến 4.294.967.295, cổng từ 1 đến 65.535.
-- Chỉ gửi tên file, bỏ phần đường dẫn. Tên dài 1–255 byte và phân biệt hoa
-  thường. Tên `.`, `..` hay tên chứa dấu `/`, `\` hoặc ký tự điều khiển
-  ASCII đều không hợp lệ. Giữ nguyên chữ cái ASCII, chữ số và các ký tự
-  `-`, `.`, `_`, `~`. Mã hóa các byte hợp lệ còn lại thành `%HH` với
-  chữ số hex viết hoa. Ví dụ, `my notes.txt` được gửi thành
-  `my%20notes.txt`. Mỗi tên file chỉ có một cách mã hóa hợp lệ.
+- Request, mã phản hồi, dòng kết quả tìm kiếm và header của frame kết
+  thúc bằng CRLF (`\r\n`). Các trường có nội dung, cách nhau đúng một
+  dấu cách ASCII. Cấm dấu cách đầu hoặc cuối dòng, tab, CR giữa dòng,
+  NUL và các byte ngoài `0x20–0x7E`. Tên lệnh không phân biệt hoa thường.
+- TCP có thể tách hoặc gộp thông điệp. Giữ các byte chưa đọc và đọc dữ
+  liệu nhị phân theo đúng độ dài đã khai báo.
+- Dòng control dài tối đa **65.536 byte trước LF**, tính cả CR. Giới
+  hạn trên kết nối peer là **781 byte trước LF**. Tính cả CRLF, hai giới hạn
+  lần lượt là 65.537 và 782 byte. Giới hạn chỉ áp dụng cho dòng văn bản.
+  LF đứng một mình trong giới hạn vẫn sai định dạng.
+- Mỗi thao tác đọc hoặc ghi đang diễn ra có thời gian chờ 30 giây.
+  Server không đặt timeout khi chờ byte đầu tiên của request tiếp theo.
+  Kết nối control dùng TCP keepalive (rảnh 60 giây, cách 10 giây giữa
+  các lần thăm dò, 3 lần thăm dò). Kết nối peer có timeout ngay khi
+  chờ request đầu tiên. Client cũng chờ tối đa 30 giây cho thao tác mở
+  kết nối TCP đang chờ trên cả hai kênh.
 
-## Control connection
+Thay mỗi trường trong dấu ngoặc góc bằng giá trị tương ứng. Riêng hai
+thẻ frame `<data>` và `<end>` được gửi cả dấu ngoặc.
 
-Lần đầu chạy, client tạo một ID ngẫu nhiên là số nguyên không dấu 32 bit
-và lưu vào `config.txt`. Sau khi mở cổng nhận yêu cầu tải file, client
-kết nối tới server và gửi `HELLO`. Server lưu ID, cổng client gửi và địa
-chỉ IPv4 lấy từ kết nối TCP.
-
-Khi đăng nhập thành công, phiên bắt đầu sử dụng ID, địa chỉ và cổng đã
-khai báo. Khi đăng xuất, server giải phóng ID và xóa các mục chia sẻ của
-phiên. Client có thể dùng lại thông tin đã khai báo để đăng nhập trên
-cùng kết nối. Khi kết nối đóng, server xóa cả thông tin khai báo.
-
-Trên control connection, phản hồi có dạng `<code>\r\n`, với response code
-gồm ba chữ số. Riêng `SEARCH` thành công có thêm số lượng kết quả trên cùng
-dòng. Server kiểm tra cú pháp trước khi kiểm tra
-trạng thái đăng nhập. Nếu lệnh sai cú pháp hoặc không được hỗ trợ,
-server trả `400` rồi tiếp tục nhận lệnh. Nếu dòng quá dài, server cố gửi
-`400` rồi đóng kết nối. Nếu không tạo được phiên, server cố gửi `503`
-rồi đóng kết nối.
-
-Khi kết nối chưa có lệnh mới, server chờ byte đầu tiên của lệnh. Nếu gặp
-EOF hoặc timeout trước khi đọc hết dòng lệnh đã bắt đầu, server bỏ phần
-đã nhận và đóng kết nối mà không gửi response code.
-
-### HELLO
-
-`HELLO <id> <port>` khai báo ID và cổng lắng nghe của client.
-
-| Tình huống | Phản hồi |
+| Trường | Quy tắc kiểm tra |
 | --- | --- |
-| Server lưu ID và cổng từ yêu cầu hợp lệ đầu tiên trên kết nối này. | `200` |
-| Thiếu hoặc thừa đối số, hoặc ID hay cổng không hợp lệ. | `400` |
-| Client đã gửi `HELLO` thành công trên kết nối này. Server giữ nguyên thông tin đã lưu. | `400` |
+| `id`, `owner-id` | Số thập phân không dấu, từ 0 đến 4.294.967.295. `owner-id` là ID bên gửi. |
+| `port` | Số thập phân không dấu, từ 1 đến 65.535. |
+| `username` | Một hoặc nhiều chữ cái ASCII, chữ số hoặc dấu gạch dưới. Phân biệt hoa thường. |
+| `password` | Ít nhất tám byte trong khoảng `0x21–0x7E`. Phân biệt hoa thường. Tổng độ dài tên người dùng và mật khẩu tối đa 65.525 byte với `REGISTER` và 65.528 byte với `LOGIN`. |
+| `filename` | Tên file không kèm đường dẫn (basename), dài 1–255 byte sau giải mã, phân biệt hoa thường. Cấm tên `.`, `..`, dấu `/`, dấu `\`, byte điều khiển ASCII và DEL. |
 
-### REGISTER
+Trường số thập phân cho phép số 0 ở đầu và không có dấu. Với tên file,
+gửi nguyên chữ cái ASCII, chữ số và `-._~`. Mã hóa mỗi byte hợp lệ còn
+lại thành `%HH` bằng hex chữ hoa. Từ chối mã thoát còn thiếu, dùng hex
+chữ thường, mã hóa byte phải giữ nguyên, để nguyên byte cần mã hóa,
+hoặc giải mã thành byte bị cấm. Chỉ giải mã một lần. Không kiểm tra hay
+chuẩn hóa Unicode. Tên đã mã hóa dài tối đa 765 byte.
 
-`REGISTER <username> <password>` tạo tài khoản. Sau khi đăng ký, client vẫn chưa đăng nhập.
+## Kết nối control
 
-| Tình huống | Phản hồi |
+Trên mỗi kết nối, server xử lý request theo thứ tự nhận, kể cả khi
+client gửi nhiều lệnh liên tiếp. Server gửi hết response cho lệnh trước
+rồi mới gửi response cho lệnh sau. Khi phiên đã sẵn sàng, server chỉ
+gửi response cho request đã nhận. Response có dạng `<code>\r\n`,
+ngoại trừ `SEARCH` thành công. Client chờ nhận đủ response trước khi
+gửi request mới, kể cả khi gửi báo cáo nền. Nếu không mở được kết nối
+TCP thì không có mã phản hồi giao thức.
+
+| Response | Khi nào server trả về |
 | --- | --- |
-| Client chưa đăng nhập và server tạo được tài khoản. | `200` |
-| Username hoặc mật khẩu sai định dạng, hoặc số đối số không đúng. | `400` |
-| Client gửi yêu cầu hợp lệ khi đã đăng nhập. | `409` |
-| Client chưa đăng nhập và username đã được đăng ký. | `409` |
-| Server gặp lỗi nội bộ khi tạo tài khoản. | `500` |
+| `400` | Dòng vượt 65.536 byte trước LF, kể cả khi LF chưa tới. Server cố gửi mã rồi đóng kết nối. |
+| `400` | Dòng trong giới hạn nhưng rỗng, chỉ kết thúc bằng LF, có ký tự hoặc dấu cách sai, hoặc dùng lệnh không hỗ trợ trên kết nối control, kể cả `GET`. Server giữ kết nối. |
+| Không có response | Server gặp EOF, timeout hoặc lỗi đọc trước khi nhận đủ request. Server đóng kết nối. Lỗi cấp phát bộ đệm dòng cũng làm đóng kết nối. |
+| `503` | Server đã chấp nhận kết nối TCP nhưng lỗi thiết lập socket, tạo phiên hoặc khởi động worker. Server cố gửi mã rồi đóng kết nối. Mã có thể đến trước request đầu tiên. |
+| Có thể chỉ nhận được một phần response | Server gặp lỗi trong khi gửi response và đóng kết nối. |
 
-### LOGIN
+Kết nối mới chưa đăng nhập và chưa đăng ký endpoint. `HELLO` thành
+công lưu endpoint. `LOGIN` thành công kích hoạt endpoint và giữ riêng
+ID. `LOGOUT` giải phóng ID, gỡ các mục chia sẻ của kết nối và giữ lại
+endpoint. Khi phát hiện mất kết nối, server xóa cả endpoint. Server
+thực hiện thay đổi trước khi trả lời, nên tài khoản có thể đã được tạo
+dù client mất response đăng ký.
 
-`LOGIN <username> <password>` xác thực người dùng và kích hoạt ID, địa chỉ và cổng đã khai báo.
+Sau khi áp dụng quy tắc định dạng dòng ở trên, đọc bảng của từng request
+từ trên xuống và lấy **dòng đầu tiên khớp điều kiện**. Bên nhận kiểm
+tra số lượng và định dạng đối số trước khi xét đăng nhập hoặc so sánh
+ID. Nếu request trên kết nối control bị từ chối mà kết nối vẫn mở,
+server giữ nguyên phiên và các mục chia sẻ. Trong cột **Response**, mã
+hoặc mẫu thông điệp in kiểu chữ code là phần gửi qua TCP trước CRLF.
+Phần chữ giải thích khi nào trả response đó và xử lý ra sao.
 
-| Tình huống | Phản hồi |
+### HELLO — Khai báo ID và cổng lắng nghe
+
+**Request** `HELLO <id> <port>`
+
+`id` là ID của client. `port` là cổng TCP mà client mở để nhận request
+tải file. Server lấy địa chỉ IPv4 từ kết nối control. Bước này chưa giữ
+riêng ID và không kiểm tra cổng có truy cập được hay không.
+
+| Response | Khi nào server trả về |
 | --- | --- |
-| Client chưa đăng nhập, thông tin đăng nhập đúng và ID đã khai báo chưa được phiên nào sử dụng. | `200` |
-| Username hoặc mật khẩu sai định dạng, hoặc số đối số không đúng. | `400` |
-| Client gửi yêu cầu hợp lệ khi đã đăng nhập. | `409` |
-| Client chưa đăng nhập và username không tồn tại hoặc mật khẩu không đúng. | `401` |
-| Thông tin đăng nhập đúng nhưng client chưa gửi `HELLO` thành công trên kết nối này. | `400` |
-| Thông tin đăng nhập đúng nhưng phiên khác đang dùng ID đã khai báo. | `409` |
-| Server gặp lỗi nội bộ khi xác thực. | `500` |
+| `400` | Request thiếu hoặc thừa đối số, hoặc có giá trị sai. ID và cổng phải là số thập phân không dấu. ID từ 0 đến 4.294.967.295, cổng từ 1 đến 65.535. |
+| `400` | Client đã gửi `HELLO` thành công trên kết nối này. Server giữ endpoint cũ, kể cả khi client đã đăng xuất hoặc gửi lại đúng ID và cổng cũ. |
+| `200` | Đây là lần đầu client gửi `HELLO` hợp lệ trên kết nối này. Server lưu địa chỉ, ID và cổng. Client vẫn chưa đăng nhập. |
 
-Nhiều client có thể đăng nhập cùng một tài khoản nếu mỗi client có ID
-riêng. Nếu client chưa đăng nhập và nhận `409` khi gửi `LOGIN`, client có
-thể thử lại trên cùng kết nối khi ID được giải phóng. Để chạy đồng thời
-cả hai client, hãy khởi động lại một client với file `--config` riêng để
-dùng ID khác.
+### REGISTER — Tạo tài khoản
 
-### LOGOUT
+**Request** `REGISTER <username> <password>`
 
-`LOGOUT` kết thúc phiên đăng nhập và giữ control connection mở.
+`username` và `password` là tên đăng nhập và mật khẩu cho tài khoản
+mới. Client có thể đăng ký trước khi gửi `HELLO`.
 
-| Tình huống | Phản hồi |
+| Response | Khi nào server trả về |
 | --- | --- |
-| Client đang đăng nhập. Server giải phóng ID, gỡ các mục chia sẻ của phiên và giữ thông tin khai báo để client đăng nhập lại. | `200` |
-| Yêu cầu có đối số. | `400` |
-| Client gửi `LOGOUT` khi chưa đăng nhập. | `401` |
+| `400` | Request thiếu hoặc thừa đối số, username chứa ký tự không hợp lệ, hoặc password sai quy tắc về độ dài hay ký tự. |
+| `409` | Client đã đăng nhập trên kết nối này. Server giữ phiên hiện tại và bỏ qua bước kiểm tra username gửi lên có còn trống hay không. |
+| `500` | Server không dùng được kho tài khoản ngay ở lần kiểm tra đầu. |
+| `409` | Username đã được đăng ký ở lần kiểm tra đầu. |
+| `500` | Server không cấp phát được bản ghi tài khoản, không tạo được salt hoặc không hash được password. |
+| `500` | Server kiểm tra lại trước khi lưu bản ghi và thấy kho tài khoản không dùng được. |
+| `409` | Một request khác đã đăng ký cùng username trong lúc server chuẩn bị bản ghi này. |
+| `500` | Server không ghi hoặc không đồng bộ được bản ghi mới. Server cố hoàn tác lần ghi. Nếu hoàn tác cũng lỗi, các request tài khoản sau đó truy cập kho trả `500`. |
+| `200` | Server đã tạo tài khoản và đồng bộ xuống đĩa. Client vẫn chưa đăng nhập. |
 
-### SHARE
+### LOGIN — Đăng nhập
 
-`SHARE <id> <filename>` đăng ký chia sẻ tên file cho phiên hiện tại.
+**Request** `LOGIN <username> <password>`
 
-| Tình huống | Phản hồi |
+`username` và `password` là thông tin đăng nhập của tài khoản đã có.
+Client phải có một lần `HELLO` thành công trên cùng kết nối để đăng
+nhập được. Server kiểm tra thông tin đăng nhập trước khi xét điều kiện
+này.
+
+| Response | Khi nào server trả về |
 | --- | --- |
-| Client đã đăng nhập, ID khớp và server thêm tên file vào chỉ mục. | `200` |
-| Phiên này đã chia sẻ tên file với cùng ID. Server giữ đúng một mục trong chỉ mục. | `200` |
-| ID hoặc tên file không hợp lệ, hoặc số đối số không đúng. | `400` |
-| Client gửi yêu cầu hợp lệ khi chưa đăng nhập. | `401` |
-| Client đã đăng nhập nhưng ID trong yêu cầu không khớp ID của phiên. | `400` |
-| Server gặp lỗi nội bộ khi thêm mục chia sẻ. | `500` |
+| `400` | Request thiếu hoặc thừa đối số, username chứa ký tự không hợp lệ, hoặc password sai quy tắc về độ dài hay ký tự. |
+| `409` | Client đã đăng nhập trên kết nối này, bất kể thông tin đăng nhập vừa gửi là gì. |
+| `500` | Server không dùng được kho tài khoản hoặc lỗi khi hash password để xác thực. |
+| `401` | Username không tồn tại hoặc password không đúng. |
+| `400` | Thông tin đăng nhập đúng nhưng client chưa gửi `HELLO` thành công trên kết nối này. |
+| `409` | Thông tin đăng nhập đúng nhưng ID mà client đã khai báo đang được một kết nối khác dùng để đăng nhập. Client có thể thử lại khi ID đó được giải phóng. |
+| `200` | Thông tin đăng nhập đúng, client đã khai báo endpoint và ID chưa được dùng. Server kích hoạt endpoint và giữ riêng ID. |
 
-Client lưu tên và đường dẫn của các file thông thường mà nó đọc được.
-Khi đã đăng nhập, client gửi `SHARE` để đăng ký với server. Nếu người dùng
-chọn một thư mục hoặc một file ở đường dẫn khác nhưng trùng tên với file
-đã lưu trong danh sách, client từ chối ngay trên máy trước khi gửi
-`SHARE`. Các client khác nhau có thể chia sẻ file cùng tên.
+Cùng một tài khoản có thể đăng nhập trên nhiều kết nối nếu mỗi kết
+nối dùng một ID khác nhau. Sau khi nhận `200`, client gửi lại `SHARE`
+cho từng file đã lưu còn đọc được. Danh sách chia sẻ của phiên trên
+server ban đầu rỗng.
 
-Client thử đọc một byte trước khi gửi `SHARE`. EOF ngay là hợp lệ với file
-rỗng. Nếu `GET` đến trong lúc đang chờ phản hồi `SHARE` cho cùng tên, luồng
-gửi chờ bằng biến điều kiện rồi kiểm tra lại trạng thái. Client không giữ
-khóa chỉ mục trong lúc chờ mạng. Lần đăng ký đầu bị từ chối sẽ không mở
-nguồn cho peer khác. Đăng ký lại bị từ chối vẫn giữ chia sẻ đã được chấp nhận.
+### LOGOUT — Đăng xuất
 
-### REPORT
+**Request** `LOGOUT`
 
-`REPORT <owner-id> <filename>` báo một lần tải lỗi qua kết nối điều khiển.
-`owner-id` lấy từ dòng tìm kiếm đã chọn hoặc từ ID của chính chủ file.
-Server biết ID bên gửi qua phiên đăng nhập.
+Lệnh không có đối số. Lệnh kết thúc phiên đăng nhập trên kết nối này.
 
-| Tình huống | Xử lý và phản hồi |
+| Response | Khi nào server trả về |
 | --- | --- |
-| Sai cú pháp, ID hoặc tên file | `400` |
-| Chưa đăng nhập | `401` |
-| Bên tải báo không kết nối được, hết hạn, peer trả lỗi hoặc luồng truyền dở | Ghi log, giữ danh sách nguồn và trả `200`. Một máy gặp lỗi chưa chứng minh nguồn đã mất. |
-| Chủ file xác nhận nguồn mất, không đọc được hoặc đổi trong lúc truyền | Gỡ đúng tên của phiên chủ, ghi log và trả `200` kể cả khi mục đã được gỡ. |
+| `400` | Client gửi kèm đối số với `LOGOUT`. |
+| `401` | Client chưa đăng nhập trên kết nối này. |
+| `200` | Client đang đăng nhập. Server giải phóng ID và gỡ các mục chia sẻ của kết nối. Server giữ socket và endpoint đã khai báo qua `HELLO` để client có thể đăng nhập lại. |
 
-Ví dụ, khi client 10 tải từ 20, cả hai có thể gửi `REPORT 20 a%20b.txt`.
-Chỉ báo cáo từ phiên 20 rút mục. Thứ tự hai báo cáo không ảnh hưởng kết quả.
-Trên máy chủ file, worker đánh dấu `pending` và báo cho luồng giám sát qua
-`eventfd`. Một bộ đếm cục bộ giúp bỏ qua lỗi của worker từ lần chia sẻ cũ.
-Luồng giám sát gửi báo cáo theo thứ tự với các lệnh của CLI trên cùng kết nối.
-Đăng lại thành công xóa báo cáo cũ chưa gửi. Lỗi lưu trên máy tải hoặc thao
-tác hủy không gây báo cáo. Mất phiên thì server dọn các mục của phiên.
+Sau `200`, client xóa kết quả tìm kiếm và chuyển các file đã lưu về
+trạng thái chờ chia sẻ. Phiên và file chia sẻ của các kết nối khác
+được giữ nguyên.
 
-### UNSHARE
+### SHARE — Đăng ký chia sẻ file
 
-`UNSHARE <filename>` gỡ tên file khỏi danh sách chia sẻ của phiên hiện tại.
+**Request** `SHARE <id> <filename>`
 
-| Tình huống | Phản hồi |
+`id` phải là ID của client đã được kích hoạt khi đăng nhập.
+`filename` là tên file đã mã hóa, không kèm đường dẫn. Server đăng ký
+tên file với endpoint của kết nối này. Nhiều client có thể chia sẻ
+cùng tên.
+
+| Response | Khi nào server trả về |
 | --- | --- |
-| Client đã đăng nhập và server gỡ mục chia sẻ khỏi phiên đó. | `200` |
-| Client đã đăng nhập và phiên này đã không còn chia sẻ tên file đó. | `200` |
-| Tên file không hợp lệ hoặc số đối số không đúng. | `400` |
-| Client gửi yêu cầu hợp lệ khi chưa đăng nhập. | `401` |
+| `400` | Request thiếu hoặc thừa đối số, ID không hợp lệ, hoặc tên file mã hóa sai. |
+| `401` | Các đối số hợp lệ nhưng client chưa đăng nhập. Server kiểm tra điều này trước khi so sánh ID. |
+| `400` | Client đã đăng nhập nhưng ID gửi lên khác ID đang hoạt động của kết nối này. |
+| `200` | Kết nối này đã chia sẻ đúng tên file đó. Server giữ một mục duy nhất. |
+| `500` | Server không cấp phát được mục chia sẻ mới. |
+| `200` | Server đã thêm tên file vào danh sách chia sẻ của kết nối này. |
 
-### SEARCH
+Client lưu mục vào danh mục local và đọc thử file trước khi gửi `SHARE`.
+File rỗng vẫn hợp lệ. Client chỉ phục vụ tải từ mục mới sau khi nhận
+`200`. Khi kết nối control còn hoạt động, việc server từ chối gửi lại
+`SHARE` không tự gỡ mục đã chia sẻ trước đó. Server không kiểm tra file
+trên máy client.
 
-`SEARCH <filename>` tìm các client khác đang chia sẻ đúng tên file.
+<a name="report"></a>
 
-| Tình huống | Phản hồi |
+### REPORT — Báo lỗi truyền file
+
+**Request** `REPORT <owner-id> <filename>`
+
+`owner-id` là ID của client dự kiến gửi file. `filename` là tên file
+đã mã hóa liên quan đến lỗi. Server xác định ai gửi báo cáo dựa vào
+phiên trên kết nối control.
+
+| Response | Khi nào server trả về |
 | --- | --- |
-| Client đã đăng nhập và tìm thấy ít nhất một peer phù hợp. | `200 <count>`, theo sau là `count` dòng kết quả. |
-| Client đã đăng nhập và không tìm thấy peer nào phù hợp. | Chỉ có dòng `200 0`. |
-| Tên file không hợp lệ hoặc số đối số không đúng. | `400` |
-| Client gửi yêu cầu hợp lệ khi chưa đăng nhập. | `401` |
-| Server gặp lỗi nội bộ khi tạo danh sách kết quả. | `500` |
+| `400` | Request thiếu hoặc thừa đối số, ID chủ file không hợp lệ, hoặc tên file mã hóa sai. |
+| `401` | Các đối số hợp lệ nhưng client gửi báo cáo chưa đăng nhập. |
+| `200` | ID chủ file trong request khác ID của client gửi báo cáo. Server ghi log và giữ nguyên các mục chia sẻ, kể cả khi không tìm thấy chủ file hoặc tên file đó. |
+| `200` | Client báo lỗi bằng ID của chính mình. Server ghi log và gỡ mục chia sẻ khớp tên của client đó nếu có. Nếu mục đã được gỡ trước đó, server vẫn trả `200`. |
 
-#### Định dạng kết quả
+Server chấp nhận báo cáo dù trước đó client chưa gửi `SEARCH` hay `GET`.
 
-Ví dụ dưới đây là một phản hồi cho lệnh `SEARCH my%20notes.txt`.
+### UNSHARE — Hủy chia sẻ file
 
-```text
-200 2
-12 127.0.0.1 9001
-34 127.0.0.1 9002
-```
+**Request** `UNSHARE <filename>`
 
-Sau dòng trạng thái là đúng `count` dòng theo định dạng
-`<id> <IPv4> <port>`. Server tìm theo tên file chính xác, bỏ qua client
-đang tìm và sắp xếp kết quả theo ID tăng dần. Nếu không có kết quả, server
-chỉ trả `200 0`. Nếu tìm kiếm gặp lỗi, server chỉ gửi một dòng chứa
-response code.
+`filename` là tên file đã mã hóa cần gỡ khỏi danh sách chia sẻ của kết
+nối gửi request.
 
-Khi tìm lần mới, client xóa lựa chọn cũ. Client chỉ hiển thị kết quả sau
-khi nhận đủ và kiểm tra tất cả các dòng. Nếu phản hồi sai định dạng hoặc
-bị thiếu, client đóng control connection. Kết quả phản ánh chỉ mục tại
-thời điểm tìm kiếm. Đến lúc tải, peer có thể đã ngắt kết nối hoặc file
-có thể đã bị gỡ.
-
-## Tải file qua peer connection
-
-### GET
-
-Client tải file kết nối trực tiếp tới peer được chọn và gửi
-`GET <owner-id> <filename>`, ví dụ `GET 12 my%20notes.txt`. Mỗi kết nối
-xử lý một yêu cầu. Peer đối chiếu ID đích trước khi mở tên trong danh sách
-chia sẻ. ID giúp phát hiện cổng đã chuyển sang peer khác. Kết quả tìm kiếm
-chọn chủ và tên. Nếu chủ cập nhật file trước khi mở, máy tải nhận bản hiện tại.
-
-| Tình huống | Phản hồi |
+| Response | Khi nào server trả về |
 | --- | --- |
-| Peer mở được file đang chia sẻ. | `200`, theo sau là các frame dữ liệu. |
-| ID đích, tên file, số đối số hoặc cú pháp dòng không hợp lệ. | `400` |
-| Peer nhận lệnh khác `GET`. | `400` |
-| Dòng yêu cầu vượt giới hạn của peer connection. | `400` |
-| Tên chưa được chia sẻ, chưa được chấp nhận hoặc đã bị gỡ. | `404` |
-| File đang được chia sẻ nhưng không còn trên đĩa hoặc không truy cập được. | `404` |
-| ID đích khác ID của peer đang nghe cổng. Tìm lại để chọn đúng peer. | `409` |
-| Lỗi tạm thời khi mở nguồn, đọc thông tin file hoặc tạo theo dõi `inotify`. | `503` |
+| `400` | Request thiếu hoặc thừa đối số, hoặc tên file mã hóa sai. |
+| `401` | Tên file hợp lệ nhưng client chưa đăng nhập. |
+| `200` | Kết nối này có chia sẻ đúng tên file. Server gỡ mục của kết nối này. |
+| `200` | Client đã đăng nhập nhưng kết nối này không chia sẻ tên file đó. Server không có mục nào để gỡ trên kết nối này. Các mục chia sẻ của client khác được giữ nguyên. |
 
-Khi gặp lỗi, peer cố gửi response code rồi đóng kết nối. Nếu gặp EOF hoặc
-timeout trong lúc vẫn đang chờ đọc dòng yêu cầu, peer đóng kết nối mà
-không gửi phản hồi.
+Client lưu việc xóa mục trong danh mục local trước khi gửi `UNSHARE`.
+Nếu server từ chối request, mục local vẫn bị xóa. Mục trên server có
+thể còn đến khi gỡ thành công hoặc ngắt kết nối.
+
+### SEARCH — Tìm client đang chia sẻ file
+
+**Request** `SEARCH <filename>`
+
+`filename` là tên file đã mã hóa cần tìm. Server chỉ xét các file do
+**những client khác đang đăng nhập** đăng ký chia sẻ. Tên file phải
+khớp chính xác, kể cả chữ hoa và chữ thường. Server bỏ qua kết nối
+đã gửi request tìm kiếm.
+
+| Response | Khi nào server trả về |
+| --- | --- |
+| `400` | Request thiếu hoặc thừa đối số, hoặc tên file mã hóa sai. |
+| `401` | Tên file hợp lệ nhưng client chưa đăng nhập. |
+| `500` | Server tìm thấy ít nhất một peer khớp tên nhưng không cấp phát được danh sách kết quả. |
+| `200 0` | Không tìm thấy client nào khác đang đăng nhập và chia sẻ đúng tên file. Server cũng trả dòng này nếu chỉ chính client tìm kiếm chia sẻ file đó. |
+| `200 <count>` và `count` dòng kết quả | Server tìm thấy ít nhất một peer khớp tên và đã tạo được danh sách kết quả. |
+
+Trong dòng `200 <count>\r\n`, `200` cho biết tìm kiếm thành công và
+`count` là số dòng kết quả theo sau. Nếu số lượng là 0 thì response
+kết thúc ngay tại dòng đó. Khi lỗi, server chỉ gửi mã số kèm CRLF.
+
+Mỗi dòng kết quả có dạng `<id> <IPv4> <port>\r\n`. `id` là ID của
+peer, `IPv4` là địa chỉ nguồn của kết nối control của peer ở dạng IPv4
+thập phân phân cách bằng dấu chấm, và `port` là cổng lắng nghe đã khai
+báo. Số lượng là số thập phân không dấu
+từ 0 đến 4.294.967.295. Server lấy danh sách tại một thời điểm, xếp
+các dòng theo giá trị ID tăng dần và chỉ trả một dòng cho mỗi peer
+khớp. Peer có thể ngừng chia sẻ sau khi server đã lập danh sách.
+
+Client xóa danh sách cũ trước lần tìm kiếm mới. Client đóng kết nối
+control nếu nhận `200` thiếu số đếm, số đếm không hợp lệ, danh sách
+quá lớn để lưu, hoặc dòng kết quả sai hay thiếu. Client kiểm tra địa
+chỉ IP và cổng, từ chối ID của chính mình, ID trùng hay sai thứ tự,
+rồi đánh số các kết quả hợp lệ từ 1.
+
+## Kết nối peer
+
+### GET — Tải file từ một peer
+
+**Request** `GET <owner-id> <filename>`
+
+`owner-id` là ID của bên gửi lấy từ dòng kết quả tìm kiếm đã chọn.
+`filename` là tên file đã mã hóa cần tải. Bên tải gửi request đến địa
+chỉ và cổng trên dòng đó. Bên gửi xử lý một request trên mỗi kết nối
+peer.
+
+Các tên như `ENODATA` là lỗi nội bộ của Linux mà bên gửi dựa vào để
+chọn mã phản hồi. Bên tải nhận mã số ghi trong cột **Response**.
+
+| Response | Khi nào peer trả về |
+| --- | --- |
+| Không có response | Không thiết lập được socket peer đã chấp nhận. Peer đóng socket. |
+| `400` | Request vượt 781 byte trước LF. Peer cố gửi mã rồi đóng socket. |
+| Không có response | Peer gặp EOF, timeout hoặc lỗi đọc trước khi nhận đủ request. Peer đóng socket. Lỗi cấp phát bộ đệm dòng cũng làm đóng socket. |
+| `400` | Dòng chỉ kết thúc bằng LF hoặc sai định dạng, dùng lệnh khác `GET`, thiếu hoặc thừa đối số, ID chủ file không hợp lệ, hoặc tên file mã hóa sai. |
+| `409` | Request hợp lệ nhưng ID gửi lên khác ID của bên gửi file. Peer kiểm tra ID trước khi tra tên file, kể cả khi bên gửi chưa đăng nhập. |
+| `404` | Tên file không có mục chia sẻ local đang hoạt động. Điều này bao gồm mục còn chờ chia sẻ, mục đã bị gỡ và trường hợp bên gửi chưa đăng nhập. Thao tác mở file trả `ENODATA` cũng trả mã này và giữ nguyên trạng thái chia sẻ. |
+| `404` | Peer không mở được file đã chia sẻ dưới dạng file thường có thể đọc. File bị mất, đường dẫn sai, thành phần cuối là symlink, bị từ chối truy cập hoặc nguồn không phải file thường thuộc trường hợp này nếu bước mở hoặc kiểm tra trả `ENOENT`, `ENOTDIR`, `ELOOP`, `EINVAL`, `EACCES` hoặc `EPERM`. Nếu mục gặp lỗi vẫn khớp với lần chia sẻ hiện tại, peer chuyển mục về trạng thái chờ và xếp `REPORT` của chủ file để gửi. |
+| `503` | Không mở hoặc kiểm tra được file vì lý do khác, không tạo được bộ theo dõi file, hoặc không lấy được kích thước ban đầu không âm. Mục chia sẻ vẫn hoạt động. |
+| `200` rồi đến các frame dữ liệu | Bên gửi đã mở file, tạo bộ theo dõi và lấy được kích thước ban đầu. Peer bắt đầu truyền file. |
+
+Với các mã lỗi, bên gửi cố gửi mã rồi đóng socket. Chủ file gửi
+`REPORT` riêng qua kết nối control. Response `404` không chờ báo cáo
+hoàn tất.
+
+Bên gửi mở file hiện tại ở đường dẫn đã lưu. Nếu `SHARE` cho tên file
+đó đang chờ response, `GET` đợi rồi kiểm tra lại trạng thái chia sẻ.
+Sau khi đăng xuất, hủy chia sẻ hoặc mất kết nối control, bên gửi
+ngừng mở file cho request mới. Nếu file đã được mở, nó có thể tiếp
+tục được truyền khi client còn chạy.
 
 ### Frame dữ liệu
 
-Sau `200\r\n`, peer gửi một hoặc nhiều frame.
+Sau `200\r\n`, bên gửi có thể gửi ngay frame cuối hoặc gửi một hay
+nhiều frame dữ liệu trước đó. Lượt truyền hoàn chỉnh luôn kết thúc
+bằng đúng một frame cuối. Hai thẻ `<data>` và `<end>` được gửi nguyên
+văn và phân biệt hoa thường.
 
-| Header | Payload |
+| Header | Payload ngay sau CRLF |
 | --- | --- |
-| `<data> <length>\r\n` | 1–65.536 byte, sau đó là frame tiếp theo. |
-| `<end> <length>\r\n` | 0–65.536 byte, kết thúc file. |
+| `<data> <length>\r\n` | Từ 1 đến 65.536 byte. Có frame tiếp theo. |
+| `<end> <length>\r\n` | Từ 0 đến 65.536 byte. Kết thúc truyền. File rỗng chỉ có frame này với độ dài 0. |
 
-Hai chuỗi `<data>` và `<end>` được gửi nguyên văn, kể cả dấu ngoặc.
-`length` là độ dài tính theo byte của phần dữ liệu nhị phân ngay sau
-header. Ví dụ sau truyền nội dung `abcde`.
+`length` là số thập phân không dấu. Payload có thể chứa bất kỳ byte
+nào. Không có ký tự phân cách sau payload, trường tổng kích thước,
+checksum hay ACK. Bên gửi đọc tối đa kích thước ban đầu của file và
+đưa các byte cuối vào frame cuối. Kích thước mỗi frame có thể thay đổi
+khi lần đọc trả về ít byte hơn số byte yêu cầu.
 
-```text
-200\r\n<data> 3\r\nabc<end> 2\r\nde
-```
+Sau `200`, nếu lỗi thì đóng socket và không gửi thêm mã. Lỗi đọc file
+nguồn làm mục chia sẻ trở về trạng thái chờ. Nếu thực hiện được bước
+kiểm tra cuối, EOF trước kích thước ban đầu, sự kiện `inotify` đang
+chờ hoặc thay đổi kích thước, mtime hay ctime cũng có kết quả đó.
+Nếu đọc metadata cuối, kiểm tra bộ theo dõi hoặc ghi socket thất bại,
+bên gửi dừng truyền và giữ mục chia sẻ. Mục chuyển về trạng thái chờ
+vẫn nằm trong danh mục local. Bên gửi xếp `REPORT` của chủ file để gửi
+khi còn kết nối. Lượt truyền cũ không thể hủy lần chia sẻ mới hơn cho
+cùng tên.
 
-Bên gửi giới hạn số byte đọc theo kích thước khi mở. Trong mỗi lượt tải,
-Linux `inotify` theo dõi file qua `/proc/self/fd` để phát hiện cả lần ghi
-cùng mốc thời gian. Trước khi phát `<end>`, peer kiểm tra sự kiện và đối
-chiếu kích thước, mtime và ctime trên cùng file đang mở. Nếu nguồn
-thay đổi hoặc đọc lỗi, peer đóng kết nối mà không báo hoàn tất. Bên nhận
-đòi đủ từng payload và frame cuối. Giao thức không truyền checksum nên
-không phát hiện được mọi trường hợp sai nội dung có cùng độ dài.
+### Hoàn tất tải và xử lý lỗi ở client
 
-Với file rỗng, peer gửi `200\r\n<end> 0\r\n`. Client ghi dữ liệu vào
-file tạm. Khi đã nhận đủ frame cuối và đồng bộ dữ liệu xuống đĩa,
-client mới lưu file vào đường dẫn đích. Nếu file đích đã tồn tại,
-client báo lỗi và giữ nguyên file đó. Nếu kết nối đóng trước khi nhận
-đủ frame cuối, lần tải thất bại.
-
-## Dữ liệu lưu trữ
-
-| Nơi lưu | Nội dung |
-| --- | --- |
-| Bộ nhớ server | ID client đang hoạt động, địa chỉ IPv4, cổng nhận yêu cầu tải file và các tên file đang chia sẻ. |
-| Cơ sở dữ liệu tài khoản | Username và hash mật khẩu có salt. |
-| Log dịch vụ | Thời điểm khởi động, dừng dịch vụ, các sự kiện kết nối và kết quả xử lý yêu cầu theo UTC. |
-| `config.txt` | ID client lưu dưới dạng số thập phân. |
-| `index.txt` | Mỗi dòng lưu tên file và đường dẫn tuyệt đối. Cả hai được mã hóa dạng hex và cách nhau bằng tab. |
-
-Sau khi đăng nhập, client đăng ký chia sẻ lại các file vẫn đọc được trong
-`index.txt`.
-
-## Tóm tắt response code
-
-### Control connection
-
-| Response code | Tình huống |
-| --- | --- |
-| `200` | Yêu cầu thành công, kể cả khi `SEARCH` không có kết quả, `SHARE` được gửi lại hoặc mục cần `UNSHARE` đã được gỡ. |
-| `400` | Lệnh sai cú pháp, không được hỗ trợ, quá dài hoặc vi phạm quy tắc giao thức, chẳng hạn gửi lại `HELLO` hoặc dùng sai ID. |
-| `401` | Lệnh yêu cầu đăng nhập hoặc thông tin đăng nhập không đúng. |
-| `409` | Username đã được đăng ký, client gửi `REGISTER` hoặc `LOGIN` khi đã đăng nhập, hoặc một phiên khác đang dùng ID đã khai báo khi `LOGIN`. |
-| `500` | Server gặp lỗi nội bộ khi xử lý tài khoản, `SHARE` hoặc `SEARCH`. |
-| `503` | Server không tạo được phiên điều khiển mới và đóng kết nối. |
-
-### Peer connection
-
-| Response code | Tình huống |
-| --- | --- |
-| `200` | Peer mở được file chia sẻ và bắt đầu gửi các frame. |
-| `400` | Peer nhận `GET` không hợp lệ, lệnh không được hỗ trợ hoặc dòng yêu cầu quá dài. |
-| `404` | File hiện không được chia sẻ, không còn trên đĩa hoặc không truy cập được. |
-| `409` | ID peer khác ID đích trong yêu cầu. |
-| `503` | Lỗi tạm thời khi mở nguồn, đọc thông tin file hoặc tạo theo dõi `inotify`. |
+- Với response từ peer, `404` cho biết file không tải được, `409` cho
+  biết endpoint đã chọn có ID chủ khác, còn `400` hoặc `503` là lỗi
+  truyền. Mã ngoài dự kiến, frame sai, EOF hoặc timeout trước khi đủ
+  payload của frame cuối đều làm tải thất bại.
+- Client ghi vào file tạm và lưu dưới tên yêu cầu sau khi nhận đủ
+  payload của frame cuối và đồng bộ file. Client không chờ EOF. Nếu
+  file đích đã tồn tại, client giữ nguyên file đó. Khi lỗi hoặc hủy
+  trước khi lưu tên đích, client cố xóa file tạm của mình.
+- Bên tải cố gửi `REPORT` khi lỗi kết nối peer, timeout hoặc lỗi
+  truyền từ phía peer nếu phiên control còn dùng được. Hủy tải, lỗi
+  file local và lỗi kết nối peer `EMFILE`, `ENFILE`,
+  `ENOMEM` hay `ENOBUFS` không phát sinh báo cáo. Client không tự thử
+  lại.
+- Response trên kết nối control sai, thiếu hoặc ngoài dự kiến làm đóng kết nối,
+  xóa kết quả tìm kiếm và ngừng lượt gửi mới. Khởi động cần `HELLO`
+  nhận `200`. `REPORT` chỉ chấp nhận `200` đơn lẻ. Sau lỗi khởi động
+  hoặc mất kết nối control, cần khởi động lại client để kết nối lại.

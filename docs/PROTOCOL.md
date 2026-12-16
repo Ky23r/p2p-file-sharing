@@ -2,293 +2,330 @@
 
 [Tiếng Việt](PROTOCOL.vi.md)
 
-## Architecture
+The directory server manages accounts, sessions and file discovery over
+IPv4 TCP. Files travel over a separate IPv4 TCP connection from the
+uploader to the downloader. The default control endpoint is
+`127.0.0.1:9000` and the default peer listening port is `9001`. A
+successful connection sends no greeting. Control traffic is plaintext.
 
-The server manages accounts, sessions, and an in-memory index of shared
-files. Each active index entry associates a client ID, the IPv4 address of
-its control connection, its peer listening port, and the filenames it shares.
+An endpoint in the server's directory consists of the client ID, the
+IPv4 address seen on its control connection, and the announced peer port.
 
-The system uses IPv4 TCP for two kinds of connections.
+## Message format
 
-- A **control connection** carries requests between a client and the server.
-- A **peer connection** carries a download request and file data directly
-  between the downloading client and the uploading client.
+- Requests, status lines, search rows and frame headers end with CRLF
+  (`\r\n`). Separate nonempty fields by one ASCII space. Leading or
+  trailing spaces, tabs, embedded CR, NUL and other bytes outside
+  `0x20–0x7E` are invalid. Request verbs are case-insensitive.
+- TCP may split or combine messages. Retain unread bytes and consume
+  binary payloads by their declared lengths.
+- The control limit is **65,536 bytes before LF**, including CR. The
+  peer limit is **781 bytes before LF**. Including CRLF, the maximum
+  line sizes are 65,537 and 782 bytes respectively. These limits apply
+  to text lines only. A bare LF within the limit is malformed.
+- Active socket reads and writes have a 30-second timeout per operation.
+  The control server waits for the start of the next command without a
+  request deadline. Control sockets use TCP keepalive (60 seconds idle,
+  10 seconds between probes, 3 probes). A peer socket times out while
+  waiting for its first request as well. The client also allows 30 seconds
+  for a pending TCP connection attempt on either channel.
 
-## Framing and values
+Replace each field in angle brackets with its value. The frame tags
+`<data>` and `<end>` include their brackets on the wire.
 
-- End each protocol line with CRLF (`\r\n`). Separate the command and its
-  arguments with a single ASCII space. Command names are case-insensitive.
-- The control server processes requests in receive order. The maximum line
-  length, including CRLF, is 65,537 bytes on the control connection and 782 bytes
-  on the peer connection. A read or write during an exchange has a 30-second
-  inactivity timeout. The server waits for the start of an idle client's next
-  command using TCP keepalive. Probes start after 60 idle seconds, run 10 seconds
-  apart, and allow up to three unanswered probes. EOF discards an incomplete line.
-- A username is case-sensitive, has at least one character, and uses only
-  ASCII letters, digits, and underscores. A password has at least eight
-  printable ASCII characters and excludes spaces. Credentials travel in
-  plaintext on the control connection. Use the application on a trusted network.
-- Client IDs and ports are unsigned decimal values. An ID ranges from 0 to
-  4,294,967,295 and a port from 1 to 65,535.
-- A filename is a case-sensitive basename of 1–255 bytes. The names `.` and
-  `..`, slashes, backslashes, and ASCII control bytes are invalid. Send ASCII
-  letters, digits, and `-`, `.`, `_`, and `~` literally. Encode other
-  permitted bytes as `%HH` using uppercase hexadecimal digits. For example,
-  `my notes.txt` becomes `my%20notes.txt`. Each filename has one valid encoding.
+| Field | Validation |
+| --- | --- |
+| `id`, `owner-id` | Unsigned decimal, 0–4,294,967,295. `owner-id` identifies the uploader. |
+| `port` | Unsigned decimal, 1–65,535. |
+| `username` | One or more ASCII letters, digits or underscores. Case-sensitive. |
+| `password` | At least eight bytes in `0x21–0x7E`. Case-sensitive. The combined username and password lengths are limited to 65,525 bytes for `REGISTER` and 65,528 bytes for `LOGIN`. |
+| `filename` | Case-sensitive basename, 1–255 bytes after decoding. No path, `.`, `..`, `/`, `\`, ASCII control byte or DEL. |
+
+Decimal fields accept leading zeros, with no sign. For filenames, transmit
+ASCII letters, digits and `-._~` literally. Encode every other permitted
+byte as `%HH` with uppercase hex. Reject lowercase or incomplete escapes,
+escaping a byte that must be literal, unescaped reserved bytes and decoded
+bytes forbidden in a basename. Decode once, without Unicode normalization
+or validation. The encoded token can be at most 765 bytes.
 
 ## Control connection
 
-On first startup, the client generates and persists a random unsigned 32-bit
-ID in `config.txt`. Once its peer listener is ready, it connects to the server
-and sends `HELLO`. The server records the ID, the announced port, and the
-connection's source IPv4 address. A successful login activates that endpoint
-and reserves the ID for the session. Logout releases the ID and removes the
-session's shares while retaining the announcement for a later login on the
-same connection. Disconnect releases the ID, shares, and announcement.
+The server processes one connection's requests in receive order, including
+pipelined requests, and sends each complete response before the next one.
+Once the session is ready, the server sends only replies to requests.
+Replies use `<code>\r\n`, except for a successful `SEARCH`. The shipped
+client waits for each complete response before sending another request,
+including background reports. If TCP never connects, there is no
+protocol reply.
 
-Control replies use `<code>\r\n` with a three-digit response code. A
-successful `SEARCH` adds a result count on the same line.
-The server validates request syntax before checking session state. It
-replies `400` to a malformed or unsupported command and continues reading
-requests. If a line exceeds the limit, the server attempts to send `400`
-and closes the connection. If the server cannot start a session, it
-attempts to send `503` and closes the connection.
-
-The server waits for the first byte of a command on an idle connection.
-Once a command starts, if the server reaches EOF or times out while waiting
-for the rest of the line, it discards the partial request and closes the
-connection without a reply.
-
-### HELLO
-
-`HELLO <id> <port>` announces the client's ID and listening port.
-
-| Scenario | Reply |
+| Response | When it is sent |
 | --- | --- |
-| The first valid announcement on this connection is recorded. | `200` |
-| An argument is missing, extra, invalid, or outside its allowed range. | `400` |
-| The connection already has an announcement. The server keeps the original one. | `400` |
+| `400` | The line exceeds 65,536 bytes before LF, even if LF has yet to arrive. The server attempts to send the code and closes the connection. |
+| `400` | The line is within the limit but is empty, ends in bare LF, has invalid characters or spacing, or uses an unsupported control command, including `GET`. The server keeps the connection open. |
+| No response | The server reaches EOF, times out or encounters a read error before receiving a complete request. It closes the connection. A line-buffer allocation failure also closes the connection. |
+| `503` | The server accepted the TCP connection but could not set up the socket, allocate a session or start its worker. It attempts to send the code and closes the connection. The code may arrive before the client sends a request. |
+| Reply may be incomplete | The server encounters a write error while sending a reply and closes the connection. |
 
-### REGISTER
+A new connection starts logged out, with no endpoint. Successful `HELLO`
+records the endpoint, and successful `LOGIN` activates it and reserves its
+ID. Successful `LOGOUT` releases the ID and removes the connection's shares
+while retaining its endpoint. When the server detects a disconnect, it
+also discards the endpoint. Accounts persist. Successful mutations occur
+before replies, so registration can persist even if its reply is lost.
 
-`REGISTER <username> <password>` creates an account. The client remains logged out after registration.
+Use the **first matching row** in each request table after applying the
+common framing rules. The receiver checks the number and format of
+arguments before checking login state or comparing IDs. A rejected
+control request leaves the session and shares as they were while the
+connection stays open. In the response column, the code or message
+pattern in monospace describes the bytes before CRLF. Text in the
+table explains when the receiver sends that response and what it does.
 
-| Scenario | Reply |
+### HELLO — Announce the client ID and listening port
+
+**Request** `HELLO <id> <port>`
+
+`id` is the client ID. `port` is the TCP port on which the client
+accepts file download requests. The server takes the IPv4 address from
+the control connection. Announcing an endpoint neither reserves the ID
+nor tests whether the port is reachable.
+
+| Response | When it is sent |
 | --- | --- |
-| The client is logged out and the server creates the account. | `200` |
-| The username or password does not meet the format rules, or the number of arguments is wrong. | `400` |
-| The client sends a valid request while logged in. | `409` |
-| The client is logged out and the username is already registered. | `409` |
-| The server encounters an internal error while creating the account. | `500` |
+| `400` | The request has a missing or extra argument, or either value is invalid. Both must be unsigned decimals. The ID range is 0 to 4,294,967,295 and the port range is 1 to 65,535. |
+| `400` | A `HELLO` already succeeded on this connection. The server keeps the original endpoint, even after logout or if the request repeats the same values. |
+| `200` | The first valid `HELLO` on this connection succeeds. The server saves the address, ID and port. The client remains logged out. |
 
-### LOGIN
+### REGISTER — Create an account
 
-`LOGIN <username> <password>` authenticates the user and activates the announced endpoint.
+**Request** `REGISTER <username> <password>`
 
-| Scenario | Reply |
+`username` and `password` are the credentials for the new account.
+Registration is allowed before `HELLO`.
+
+| Response | When it is sent |
 | --- | --- |
-| The client is logged out, the credentials are correct, and the announced ID is available. | `200` |
-| The username or password does not meet the format rules, or the number of arguments is wrong. | `400` |
-| The client sends a valid request while already logged in. | `409` |
-| The client is logged out and the username is unknown or the password is incorrect. | `401` |
-| The credentials are correct, but the client has not completed `HELLO` on this connection. | `400` |
-| The credentials are correct, but another session is using the announced ID. | `409` |
-| The server encounters an internal error while checking the credentials. | `500` |
+| `400` | The request has a missing or extra argument, the username contains a forbidden character, or the password fails the length or character rules. |
+| `409` | The client is already logged in on this connection. The server does not check whether the requested username is available. |
+| `500` | The server cannot use the account store at the first check. |
+| `409` | The username is already registered at the first check. |
+| `500` | The server cannot allocate the account record, generate a salt or hash the password. |
+| `500` | The account store is unusable when the server checks again before saving the record. |
+| `409` | Another request registered the same username while the server was preparing this record. |
+| `500` | The server could not write or sync the new record. It attempts to undo the write. If that also fails, later account requests that reach the store return `500`. |
+| `200` | The account was created and synced to disk. The client remains logged out. |
 
-Multiple clients can use the same account at the same time with distinct
-client IDs. If a logged-out client receives `409` on `LOGIN`, it can retry
-on the same connection after the ID is released. To run both clients at
-the same time, restart one with a separate `--config` file for a different ID.
+### LOGIN — Sign in
 
-### LOGOUT
+**Request** `LOGIN <username> <password>`
 
-`LOGOUT` ends the login session and keeps the control connection open.
+`username` and `password` are the credentials of an existing account.
+The client needs a successful `HELLO` on the same connection before
+it can log in. The server checks credentials before checking that
+requirement.
 
-| Scenario | Reply |
+| Response | When it is sent |
 | --- | --- |
-| The client is logged in. The server releases its ID and removes its shares, keeping the announcement for a later login. | `200` |
-| The request includes arguments. | `400` |
-| The client sends `LOGOUT` while already logged out. | `401` |
+| `400` | The request has a missing or extra argument, the username contains a forbidden character, or the password fails the length or character rules. |
+| `409` | This connection is already logged in, regardless of the credentials supplied. |
+| `500` | The server cannot use the account store or cannot hash the password for verification. |
+| `401` | The username is unknown or the password is incorrect. |
+| `400` | The credentials are correct, but the client has yet to complete `HELLO` on this connection. |
+| `409` | The credentials are correct, but a different logged-in connection is using the ID announced by the client. The client can retry when the ID is released. |
+| `200` | The credentials are correct, an endpoint has been announced and its ID is available. The server activates the endpoint and reserves the ID. |
 
-### SHARE
+Several connections can use the same account as long as their active
+IDs differ. After receiving `200`, the client sends `SHARE` again for
+each readable file in its saved catalog. The server starts the session
+with an empty share list.
 
-`SHARE <id> <filename>` registers a filename in the current session's shares.
+### LOGOUT — Sign out
 
-| Scenario | Reply |
+**Request** `LOGOUT`
+
+The command takes no arguments. It ends the login session on this
+connection.
+
+| Response | When it is sent |
 | --- | --- |
-| The client is logged in, the ID matches, and the filename is added to the index. | `200` |
-| The same session already advertises the filename under the same ID. The server keeps a single listing. | `200` |
-| The ID or filename is invalid, or the number of arguments is wrong. | `400` |
-| The client sends a valid request while logged out. | `401` |
-| The client is logged in and the supplied ID differs from the session's ID. | `400` |
-| The server encounters an internal error while adding the listing. | `500` |
+| `400` | The client sent an argument with `LOGOUT`. |
+| `401` | The client is already logged out on this connection. |
+| `200` | The client was logged in. The server releases its ID and removes its shares. It keeps the socket and the endpoint recorded by `HELLO` so the client can log in again. |
 
-The client saves readable regular files in its local catalog and advertises
-them when logged in. A directory or a different local file with the same
-basename is rejected locally, so the operation produces no server reply.
-Different clients may share the same filename.
+After `200` the client clears its search results and marks its saved
+shares pending. Other connections keep their sessions and shares.
 
-The client probes one byte before sending `SHARE`. Immediate EOF is valid
-for an empty file. A `GET` arriving while a `SHARE` for that name is in
-flight waits on a condition variable, then checks the share again. The
-index mutex is released while waiting. Rejection keeps the previous state,
-so a rejected first share cannot expose the source.
+### SHARE — Register a file for sharing
 
-### REPORT
+**Request** `SHARE <id> <filename>`
 
-`REPORT <owner-id> <filename>` reports a download failure on the control
-connection. The downloader uses the owner ID from its search result.
-The uploader uses its own ID. The server knows the sender from the session.
+`id` must be the ID this client activated at login. `filename` is the
+encoded basename of the file. The server adds the name to the list for
+this connection's endpoint. Different clients can share the same name.
 
-| Scenario | Handling and reply |
+| Response | When it is sent |
 | --- | --- |
-| Invalid syntax, ID or filename | `400` |
-| Logged out | `401` |
-| The downloader observes a connection failure, timeout, peer error or incomplete transfer | Log the observation, keep all sources and reply `200`. A failed request alone cannot establish that the file is gone. |
-| The owner detects a missing or unreadable file or a change during upload | Remove that name from the owner's session, log the report and reply `200` even if already removed. |
+| `400` | The request has a missing or extra argument, an invalid ID, or an invalid encoded filename. |
+| `401` | The arguments are valid, but the client is logged out. The server checks this before comparing IDs. |
+| `400` | The client is logged in, but the supplied ID differs from this connection's active ID. |
+| `200` | This connection already shares the exact name. The server keeps one listing. |
+| `500` | The server cannot allocate a new listing. |
+| `200` | The server adds the filename to this connection's shares. |
 
-For example, if client 10 downloads from 20, both might send
-`REPORT 20 my%20notes.txt`. Only the message from session 20 removes the
-listing. Either ordering works. The upload worker marks the local entry
-pending and wakes the control monitor via `eventfd`. A local counter keeps
-old workers from revoking later shares. The monitor serializes reports with
-CLI requests on the same connection. A successful new share clears any
-unsent failure for the old share. Local storage failures and cancellation
-do not trigger reports. Losing a session clears its listings.
+The client saves the local entry and probes the file before sending
+`SHARE`. An empty file passes the probe. It serves a new share after
+receiving `200`. Rejecting a repeat `SHARE` leaves any earlier
+publication in place while the control connection remains usable.
+The server does not check the file on the client's disk.
 
-### UNSHARE
+<a name="report"></a>
 
-`UNSHARE <filename>` removes a filename from the current session's shares.
+### REPORT — Report a file transfer failure
 
-| Scenario | Reply |
+**Request** `REPORT <owner-id> <filename>`
+
+`owner-id` is the ID of the client expected to serve the file.
+`filename` is the encoded basename involved. The server identifies the
+sender from the control connection.
+
+| Response | When it is sent |
 | --- | --- |
-| The client is logged in and the server removes the listing from that session. | `200` |
-| The client is logged in and that session already has no listing for the filename. | `200` |
-| The filename is invalid or the number of arguments is wrong. | `400` |
-| The client sends a valid request while logged out. | `401` |
+| `400` | The request has a missing or extra argument, an invalid owner ID, or an invalid encoded filename. |
+| `401` | The arguments are valid, but the sender is logged out. |
+| `200` | The supplied owner ID differs from the sender's own ID. The server records the report and leaves all listings intact, whether or not it can find that owner or filename. |
+| `200` | The sender uses its own ID. The server records the report and removes that filename from the sender's shares if present. It still returns `200` if the listing was already absent. |
 
-### SEARCH
+The server accepts a report without requiring a prior `SEARCH` or `GET`.
 
-`SEARCH <filename>` finds other clients sharing the exact filename.
+### UNSHARE — Remove a file from sharing
 
-| Scenario | Reply |
+**Request** `UNSHARE <filename>`
+
+`filename` is the encoded basename to remove from this connection's
+shares.
+
+| Response | When it is sent |
 | --- | --- |
-| The logged-in client finds one or more matching peers. | `200 <count>` followed by `count` rows. |
-| The logged-in client finds zero matching peers. | `200 0` with no following rows. |
-| The filename is invalid or the number of arguments is wrong. | `400` |
-| The client sends a valid request while logged out. | `401` |
-| The server encounters an internal error while building the result list. | `500` |
+| `400` | The request has a missing or extra argument, or the filename encoding is invalid. |
+| `401` | The filename is valid, but the client is logged out. |
+| `200` | This connection shares the filename. The server removes its listing. |
+| `200` | The client is logged in but this connection does not share the filename. There is nothing to remove from this connection. Other clients' listings stay available. |
 
-#### Response format
+The client saves the local removal before sending `UNSHARE`. If the
+server rejects the request, the local removal still stands and the
+server may keep its listing until a successful withdrawal or disconnect.
 
-For a successful `SEARCH my%20notes.txt`, the server could reply with the
-following lines.
+### SEARCH — Find peers sharing a file
 
-```text
-200 2
-12 127.0.0.1 9001
-34 127.0.0.1 9002
-```
+**Request** `SEARCH <filename>`
 
-Exactly `count` rows of `<id> <IPv4> <port>` follow the status line. The
-server matches the exact filename, excludes the requester, and sorts rows
-by ascending ID. `200 0` completes an empty result. A search error consists
-of a single status line.
+`filename` is the encoded basename to find. The server looks for an
+exact match among files registered by **other clients that are currently
+logged in**. It excludes the control connection that sent the request.
 
-The client clears its previous selection when it starts a search. It
-displays the new list after receiving and validating all rows. A malformed
-or incomplete reply ends the control session. Search results describe the
-index at the time of the request. A listed peer or file may become
-unavailable before download.
-
-## Peer download
-
-### GET
-
-The downloader connects to the selected peer and sends
-`GET <owner-id> <filename>`, for example `GET 12 my%20notes.txt`.
-Each connection serves one request. The uploader checks the target ID
-before opening an active share. This catches a different peer reusing
-the port. A search selects an owner and a name. Changes made before
-the file is opened are reflected in the downloaded contents.
-
-| Scenario | Reply |
+| Response | When it is sent |
 | --- | --- |
-| The uploader opens the shared file. | `200` followed by file frames. |
-| The ID, filename, argument count, or line syntax is invalid. | `400` |
-| The peer receives a command other than `GET`. | `400` |
-| The request line exceeds the peer connection's limit. | `400` |
-| The filename has no active share. This includes files never shared, rejected, or withdrawn. | `404` |
-| The shared file is missing or inaccessible. | `404` |
-| The target ID differs from the listening peer. Search again. | `409` |
-| Opening or inspecting the source or starting an `inotify` watch fails temporarily. | `503` |
+| `400` | The request has a missing or extra argument, or the filename encoding is invalid. |
+| `401` | The filename is valid, but the client is logged out. |
+| `500` | The server found at least one matching peer but could not allocate the result list. |
+| `200 0` | No other logged-in client shares the exact filename. This also applies if only the requesting client shares it. |
+| `200 <count>` followed by `count` rows | The server found one or more matching peers and built their result list. |
 
-For an error reply, the uploader attempts to send the status line and
-closes the peer connection. If the uploader reaches EOF or times out
-while still waiting for a request line, it closes the connection without
-a reply.
+In `200 <count>\r\n`, `200` means the search succeeded and `count`
+tells the client how many rows to read. A count of 0 ends the response.
+Errors return only their numeric code followed by CRLF.
+
+Each result row has the format `<id> <IPv4> <port>\r\n`. `id` is the
+peer's ID, `IPv4` is the source address of its control connection in
+dotted-decimal IPv4 notation, and `port` is its announced listening port.
+The count is an unsigned
+decimal from 0 to 4,294,967,295. The server captures all results together
+and lists them by increasing numeric ID, once per matching peer. A peer
+may stop sharing after the server has built the list.
+
+The client clears old results before each search. It ends the control
+session if it receives a bare `200`, an invalid count, a list it cannot
+store, or a missing or invalid row. It checks the IP address and port
+and rejects its own ID, repeated IDs or IDs out of order. It numbers
+accepted results from 1.
+
+## Peer connection
+
+### GET — Download a file from a peer
+
+**Request** `GET <owner-id> <filename>`
+
+`owner-id` is the uploader ID from the selected search row.
+`filename` is the encoded basename to download. The downloader sends
+the request to the row's address and port. The uploader processes one
+request per peer connection.
+
+Names such as `ENODATA` are Linux error values the uploader uses to
+choose a response. The downloader receives the numeric status shown
+in the response column.
+
+| Response | When it is sent |
+| --- | --- |
+| No response | Setting up the accepted peer socket fails. The peer closes it. |
+| `400` | The request exceeds 781 bytes before LF. The peer attempts to send the code, then closes. |
+| No response | The peer reaches EOF, times out or encounters a read error before receiving a complete request. It closes the socket. A line-buffer allocation failure also closes the socket. |
+| `400` | The request ends in bare LF, is otherwise malformed, uses a command other than `GET`, has a missing or extra argument, or has an invalid owner ID or encoded filename. |
+| `409` | The request is valid, but the supplied ID differs from the uploader's ID. The peer checks this before looking up the file, even when it is logged out. |
+| `404` | There is no active local share for that name. This includes a pending or withdrawn share and a logged-out uploader. An open error of `ENODATA` also returns this code without changing share state. |
+| `404` | The uploader cannot open the shared file as a readable regular file. Missing files, invalid paths, final symlinks, access denials and non-regular files fall here when the source check returns `ENOENT`, `ENOTDIR`, `ELOOP`, `EINVAL`, `EACCES` or `EPERM`. If the failing share still matches the current publication, the uploader marks it pending and queues an owner `REPORT`. |
+| `503` | The source cannot be opened or checked for another reason, the uploader cannot start its file watch, or it cannot obtain a nonnegative initial size. The share stays active. |
+| `200` followed by file frames | The uploader opened the file, started the watch and obtained the initial size. It starts streaming the file. |
+
+For any error code, the uploader attempts to send the code and closes
+the socket. It sends an owner `REPORT` separately on the control
+connection, without delaying the `404` reply.
+
+The uploader opens the file currently at the saved path. While a `SHARE`
+for that filename is awaiting a response, `GET` waits and then checks
+whether the file is shared. Logout, unshare or control loss prevents new
+opens. An already open file can continue transferring while the client
+is running.
 
 ### Transfer frames
 
-After `200\r\n`, the uploader sends one or more frames.
+After `200\r\n`, read zero or more data frames followed by one final frame.
+The tags `<data>` and `<end>` are literal and case-sensitive.
 
-| Frame header | Payload and meaning |
+| Header | Binary payload immediately after CRLF |
 | --- | --- |
-| `<data> <length>\r\n` | 1–65,536 bytes, followed by another frame. |
-| `<end> <length>\r\n` | 0–65,536 bytes, completing the file. |
+| `<data> <length>\r\n` | 1–65,536 bytes. Another frame follows. |
+| `<end> <length>\r\n` | 0–65,536 bytes. Completes the transfer. A zero-byte file has only this frame with length 0. |
 
-The angle brackets around `data` and `end` are literal. The decimal length
-counts exactly the binary bytes immediately following the header. For
-example, the following stream carries `abcde`.
+`length` is unsigned decimal. Payload can contain any byte. There is no
+separator after a payload, total size field, checksum or acknowledgment.
+The uploader reads at most the initial file size and puts its last block
+in the final frame. Frame boundaries can vary with short reads.
 
-```text
-200\r\n<data> 3\r\nabc<end> 2\r\nde
-```
+After `200`, failures close the stream without a second status. A source
+read error invalidates the local share. If the final checks run,
+premature source EOF, a pending `inotify` event, or a change in size,
+mtime or ctime also invalidates it. Failure to read final metadata,
+check the watch or write to the socket aborts the transfer without
+invalidating the share. An invalidated share stays in the local catalog
+as pending. The uploader queues an owner `REPORT` while connected. An
+older transfer cannot invalidate a newer publication of the same name.
 
-The uploader bounds reads by the initial size. During a transfer, Linux
-`inotify` watches the open file via `/proc/self/fd` to catch writes with the
-same timestamp. Before sending `<end>` the uploader checks for events and
-rechecks size, mtime and ctime on the open file. A source change
-or a read failure ends the stream without a final frame. The downloader
-requires every declared payload and the final frame. Without a content
-checksum the protocol cannot detect all same-length substitutions.
+### Client completion and errors
 
-An empty file uses `200\r\n<end> 0\r\n`. The downloader writes to a temporary
-file, receives the final frame in full, and syncs the data before publishing
-the file. If the destination already exists, it is preserved and the download
-fails. EOF before the complete final frame is a failed download.
-
-## Stored data
-
-| Location | Contents |
-| --- | --- |
-| Server memory | Active client IDs, IPv4 addresses, listening ports, and shared filenames. |
-| Account database | Usernames and salted password hashes. |
-| Service log | UTC records of startup, shutdown, connections, and request outcomes. |
-| `config.txt` | The client's persistent decimal ID. |
-| `index.txt` | Shared basenames and absolute paths, encoded as hexadecimal fields separated by a tab, one record per line. |
-
-After login, the client republishes readable files saved in its catalog.
-
-## Response code summary
-
-### Control connection
-
-| Response code | Condition |
-| --- | --- |
-| `200` | The request succeeds. This includes an empty `SEARCH`, a repeated `SHARE`, and an `UNSHARE` for an absent listing. |
-| `400` | The request is malformed, unsupported, or too long, or it violates a protocol rule such as sending a second `HELLO` or using the wrong ID. |
-| `401` | The command requires login, or the supplied login credentials are incorrect. |
-| `409` | The username is already registered, a logged-in client sends `REGISTER` or `LOGIN`, or another session already uses the ID announced for `LOGIN`. |
-| `500` | An internal error occurs while processing an account, `SHARE`, or `SEARCH` request. |
-| `503` | The server cannot set up a new control session and closes the connection. |
-
-### Peer connection
-
-| Response code | Condition |
-| --- | --- |
-| `200` | The uploader opens the shared file and starts sending frames. |
-| `400` | The peer receives an invalid `GET`, an unsupported command, or an oversized request line. |
-| `404` | The file has no active share, is missing, or is inaccessible. |
-| `409` | The peer ID differs from the requested owner. |
-| `503` | Opening or inspecting the source or starting an `inotify` watch fails temporarily. |
+- For a peer response, `404` means the file is unavailable, `409` means
+  the selected endpoint has a different owner ID, and `400` or `503` is
+  a transfer failure. An unexpected status, invalid frame, or EOF or
+  timeout before the entire final payload also fails the download.
+- The client writes to a temporary file and publishes it under the
+  requested name after receiving the complete final payload and syncing
+  the file. It does not wait for EOF. An existing destination is preserved.
+  On failure or cancellation before publication, the client attempts to
+  remove its temporary file.
+- The downloader attempts a `REPORT` for connection, timeout and remote
+  transfer failures while its control session is usable. Cancellation,
+  local file errors, and peer-connect errors `EMFILE`, `ENFILE`, `ENOMEM`
+  and `ENOBUFS` do not trigger a report. There is no automatic retry.
+- A malformed, incomplete or unexpected control reply ends the control
+  connection, clears results and disables new uploads. Startup requires
+  `HELLO` to receive `200`, and `REPORT` accepts only bare `200`. Failed
+  startup or control loss requires restarting the client to reconnect.

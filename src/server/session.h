@@ -59,7 +59,8 @@ enum session_result session_hello(session_manager *manager, session *client,
 
 /* Canonical filename tokens are validated by the dispatcher. File ownership
  * and index changes are protected by the session mutex, together with HELLO,
- * logout and disconnect. No socket/log I/O occurs under that mutex.
+ * logout and disconnect. These file-index operations do not send replies
+ * or write logs while holding the mutex.
  */
 enum session_result session_share(session_manager *manager, session *client,
                                   uint32_t id, const char *filename);
