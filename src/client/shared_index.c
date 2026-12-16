@@ -12,6 +12,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define CATALOG_LINE_CAP (2 * (FILE_NAME_CAP + FILE_PATH_CAP) + 2)
+
 struct SharedIndex {
     pthread_mutex_t mutex;
     pthread_mutex_t writer;
@@ -19,6 +21,7 @@ struct SharedIndex {
     char publishing[FILE_NAME_CAP];
     uint64_t generation;
     int changes;
+    int catalog_fd; /* Keep the inode alive even if the path is removed. */
     struct stat catalog;
     char *path;
     int lock_fd;
@@ -68,6 +71,33 @@ int shared_file_open(const char *path)
     return -1;
 }
 
+static bool catalog_matches(const struct stat *saved, const struct stat *current)
+{
+    return saved->st_dev == current->st_dev && saved->st_ino == current->st_ino &&
+           current->st_nlink == 1 && saved->st_size == current->st_size &&
+           saved->st_mtim.tv_sec == current->st_mtim.tv_sec &&
+           saved->st_mtim.tv_nsec == current->st_mtim.tv_nsec;
+}
+
+/* A same-length edit can leave mtime unchanged. Compare each old record,
+ * including the one being removed, against the still-open catalog. */
+static int check_catalog_record(int fd, off_t offset, const char *expected, size_t length)
+{
+    char actual[CATALOG_LINE_CAP];
+    size_t done = 0;
+    while (done < length) {
+        ssize_t n = pread(fd, actual + done, length - done, offset + (off_t)done);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0)
+            return errno;
+        if (n == 0)
+            return ESTALE;
+        done += (size_t)n;
+    }
+    return memcmp(expected, actual, length) == 0 ? 0 : ESTALE;
+}
+
 /* Only writers can resize the array or change names/paths. Holding writer
  * alone keeps these stable while readers and revocations run during fsync.
  * On addition the extra slot has been initialized but is not visible yet. */
@@ -86,29 +116,48 @@ static int save_index(SharedIndex *index, size_t count, size_t skip)
         if (fd >= 0)
             close(fd);
     } else {
+        off_t offset = 0;
         for (size_t i = 0; i < count && error == 0; ++i) {
-            if (i == skip)
-                continue;
-            char name[FILE_NAME_HEX_CAP], path[FILE_PATH_CAP * 2];
+            char name[FILE_NAME_HEX_CAP], path[FILE_PATH_CAP * 2], line[CATALOG_LINE_CAP];
             file_hex_encode(index->entries[i].name, name, sizeof(name));
             file_hex_encode(index->entries[i].path, path, sizeof(path));
-            if (fprintf(file, "%s\t%s\n", name, path) < 0)
-                error = errno;
+            int length = snprintf(line, sizeof(line), "%s\t%s\n", name, path);
+            if (length < 0 || (size_t)length >= sizeof(line)) {
+                error = EOVERFLOW;
+                break;
+            }
+            if (i < index->count) {
+                error = check_catalog_record(index->catalog_fd, offset, line, (size_t)length);
+                offset += length;
+            }
+            if (error == 0 && i != skip && fwrite(line, 1, (size_t)length, file) != (size_t)length)
+                error = errno == 0 ? EIO : errno;
         }
         struct stat replacement, current;
         if (error == 0 && (fflush(file) != 0 || fsync(fd) != 0 || fstat(fd, &replacement) != 0))
             error = errno;
+        int next_fd = -1;
+        if (error == 0) {
+            next_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+            if (next_fd < 0)
+                error = errno;
+        }
         if (fclose(file) != 0 && error == 0)
             error = errno;
         if (error == 0) {
             if (lstat(index->path, &current) != 0)
                 error = errno;
-            else if (current.st_dev != index->catalog.st_dev || current.st_ino != index->catalog.st_ino)
+            else if (!catalog_matches(&index->catalog, &current))
                 error = ESTALE;
             else if (rename(temporary, index->path) != 0)
                 error = errno;
-            else
-                index->catalog = replacement;
+        }
+        if (error == 0) {
+            close(index->catalog_fd);
+            index->catalog_fd = next_fd;
+            index->catalog = replacement;
+        } else if (next_fd >= 0) {
+            close(next_fd);
         }
     }
     if (fd >= 0 && error != 0 && unlink(temporary) != 0 && errno != ENOENT)
@@ -157,7 +206,7 @@ static int read_index(SharedIndex *index)
         errno = error;
         return -1;
     }
-    char line[2 * (FILE_NAME_CAP + FILE_PATH_CAP) + 2];
+    char line[CATALOG_LINE_CAP];
     int error = 0;
     while (fgets(line, sizeof(line), file) != NULL) {
         size_t length = strlen(line);
@@ -184,6 +233,11 @@ static int read_index(SharedIndex *index)
     }
     if (error == 0 && ferror(file))
         error = errno == 0 ? EIO : errno;
+    if (error == 0) {
+        index->catalog_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        if (index->catalog_fd < 0)
+            error = errno;
+    }
     if (fclose(file) != 0 && error == 0)
         error = errno;
     if (error == 0)
@@ -218,6 +272,7 @@ SharedIndex *shared_index_load(const char *path)
         errno = error;
         return NULL;
     }
+    index->catalog_fd = -1;
     index->lock_fd = -1;
     index->changes = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (index->changes < 0)
@@ -252,6 +307,8 @@ void shared_index_destroy(SharedIndex *index)
 {
     if (index == NULL)
         return;
+    if (index->catalog_fd >= 0)
+        close(index->catalog_fd);
     if (index->lock_fd >= 0)
         close(index->lock_fd);
     if (index->changes >= 0)

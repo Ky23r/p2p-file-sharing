@@ -2,6 +2,7 @@
 
 import concurrent.futures
 import io
+import os
 from pathlib import Path
 import queue
 import socket
@@ -753,6 +754,40 @@ class ClientFileTests(unittest.TestCase):
         restarted.login()
         restarted.expect("Shared")
         self.assertEqual(self.peer_get(restarted, "file.bin"), single_frame_reply(b"data"))
+
+    def test_external_catalog_edit_blocks_the_next_save(self):
+        client = self.client()
+        client.login()
+        self.share(client, "one.bin", b"one")
+        catalog = client.directory / "index.txt"
+        catalog.write_bytes(b"")  # Same inode, but the cached list is now stale.
+        (client.directory / "two.bin").write_bytes(b"two")
+        client.send("share two.bin\nshares\nlogout")
+        client.expect("one.bin (shared)")
+        client.expect("Logged out")
+        self.assertIn("Cannot share file", client.errors())
+        self.assertEqual(catalog.read_bytes(), b"")
+        self.assertEqual(list(client.directory.glob("index.txt.tmp.*")), [])
+        self.assertNotIn(b"SHARE 1 two.bin\r\n", self.server.requests)
+
+    def test_same_size_catalog_edit_does_not_get_overwritten_by_unshare(self):
+        client = self.client()
+        client.login()
+        self.share(client, "one.bin", b"one")
+        catalog = client.directory / "index.txt"
+        saved = catalog.stat()
+        other = client.directory / "two.bin"
+        edited = f"{other.name.encode().hex()}\t{str(other).encode().hex()}\n".encode()
+        self.assertEqual(len(edited), saved.st_size)
+        catalog.write_bytes(edited)
+        os.utime(catalog, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+        client.send("unshare one.bin\nshares\nlogout")
+        client.expect("one.bin (shared)")
+        client.expect("Logged out")
+        self.assertIn("Cannot save share removal", client.errors())
+        self.assertEqual(catalog.read_bytes(), edited)
+        self.assertEqual(list(client.directory.glob("index.txt.tmp.*")), [])
+        self.assertNotIn(b"UNSHARE one.bin\r\n", self.server.requests)
 
     def test_replaced_catalog_is_never_overwritten_by_share(self):
         client = self.client()
