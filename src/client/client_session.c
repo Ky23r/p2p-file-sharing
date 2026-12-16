@@ -453,7 +453,8 @@ enum request_result client_search(ClientSession *client, const char *query)
     uint64_t count;
     if (protocol_tokens(client->response, length, fields, 2) != 2 ||
         protocol_status(fields[0], strlen(fields[0])) != STATUS_OK ||
-        !protocol_parse_uint64(fields[1], SIZE_MAX / sizeof(*client->results), &count)) {
+        !protocol_parse_uint64(fields[1], UINT32_MAX, &count) ||
+        count > SIZE_MAX / sizeof(*client->results)) {
         result = fail_locked(client);
         goto unlock;
     }

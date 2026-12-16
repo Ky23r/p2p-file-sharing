@@ -111,7 +111,7 @@ mới. Client có thể đăng ký trước khi gửi `HELLO`.
 | `500` | Server không cấp phát được bản ghi tài khoản, không tạo được salt hoặc không hash được password. |
 | `500` | Server kiểm tra lại trước khi lưu bản ghi và thấy kho tài khoản không dùng được. |
 | `409` | Một request khác đã đăng ký cùng username trong lúc server chuẩn bị bản ghi này. |
-| `500` | Server không ghi hoặc không đồng bộ được bản ghi mới. Server cố hoàn tác lần ghi. Nếu hoàn tác cũng lỗi, các request tài khoản sau đó truy cập kho trả `500`. |
+| `500` | Server không thêm hoặc không đồng bộ được bản ghi mới. Nếu lỗi xảy ra khi ghi hoặc đồng bộ, server cố hoàn tác lần ghi. Nếu hoàn tác cũng lỗi, các request tài khoản sau đó truy cập kho trả `500`. |
 | `200` | Server đã tạo tài khoản và đồng bộ xuống đĩa. Client vẫn chưa đăng nhập. |
 
 ### LOGIN — Đăng nhập
@@ -172,7 +172,8 @@ cùng tên.
 | `500` | Server không cấp phát được mục chia sẻ mới. |
 | `200` | Server đã thêm tên file vào danh sách chia sẻ của kết nối này. |
 
-Client lưu mục vào danh mục local và đọc thử một byte trước khi gửi
+CLI lưu đường dẫn sau khi phân giải và dùng tên file cuối đường dẫn.
+Khi đã đăng nhập, client đọc thử một byte từ đường dẫn đó trước khi gửi
 `SHARE`. File có kích thước 0 phải trả EOF ngay. Với kích thước lớn
 hơn 0, client phải đọc được một byte. Mục mới chỉ phục vụ tải sau khi nhận
 `200`. Khi kết nối control còn hoạt động, việc server từ chối gửi lại
@@ -193,10 +194,12 @@ phiên trên kết nối control.
 | --- | --- |
 | `400` | Request thiếu hoặc thừa đối số, ID chủ file không hợp lệ, hoặc tên file mã hóa sai. |
 | `401` | Các đối số hợp lệ nhưng client gửi báo cáo chưa đăng nhập. |
-| `200` | ID chủ file trong request khác ID của client gửi báo cáo. Server ghi log và giữ nguyên các mục chia sẻ, kể cả khi không tìm thấy chủ file hoặc tên file đó. |
-| `200` | Client báo lỗi bằng ID của chính mình. Server ghi log và gỡ mục chia sẻ khớp tên của client đó nếu có. Nếu mục đã được gỡ trước đó, server vẫn trả `200`. |
+| `200` | ID chủ file trong request khác ID của client gửi báo cáo. Server giữ nguyên các mục chia sẻ, kể cả khi không tìm thấy chủ file hoặc tên file đó. |
+| `200` | Client báo lỗi bằng ID của chính mình. Server gỡ mục chia sẻ khớp tên của client đó nếu có. Nếu mục đã được gỡ trước đó, server vẫn trả `200`. |
 
 Server chấp nhận báo cáo dù trước đó client chưa gửi `SEARCH` hay `GET`.
+Server cố ghi log cho báo cáo hợp lệ. Lỗi ghi log không ảnh hưởng đến
+response hoặc danh sách chia sẻ.
 
 ### UNSHARE — Hủy chia sẻ file
 
@@ -212,7 +215,8 @@ nối gửi request.
 | `200` | Kết nối này có chia sẻ đúng tên file. Server gỡ mục của kết nối này. |
 | `200` | Client đã đăng nhập nhưng kết nối này không chia sẻ tên file đó. Server không có mục nào để gỡ trên kết nối này. Các mục chia sẻ của client khác được giữ nguyên. |
 
-Lệnh `unshare NAME` trên CLI xóa mục đã lưu trước khi gửi `UNSHARE`.
+Lệnh `unshare NAME` trên CLI xóa mục đã lưu trước. Client chỉ gửi
+`UNSHARE` qua TCP khi đang đăng nhập.
 Khi người dùng chạy lại `share PATH`, client cũng gửi `UNSHARE` nếu
 phân giải được thư mục cha và xác nhận đúng đường dẫn đang chia sẻ
 đã mất. Khi đó client giữ mục đã lưu ở trạng thái `pending` để khôi phục.
@@ -242,10 +246,11 @@ Trong dòng `200 <count>\r\n`, `200` cho biết tìm kiếm thành công và
 kết thúc ngay tại dòng đó. Khi lỗi, server chỉ gửi mã số kèm CRLF.
 
 Mỗi dòng kết quả có dạng `<id> <IPv4> <port>\r\n`. `id` là ID của
-peer, `IPv4` là địa chỉ nguồn của kết nối control của peer ở dạng IPv4
-thập phân phân cách bằng dấu chấm, và `port` là cổng lắng nghe đã khai
-báo. Số lượng là số thập phân không dấu
-từ 0 đến 4.294.967.295. Server lấy danh sách tại một thời điểm, xếp
+peer, `IPv4` là địa chỉ nguồn của kết nối control của peer, và `port` là
+cổng lắng nghe đã khai báo. Địa chỉ `IPv4` gồm bốn số thập phân từ 0 đến
+255, ngăn cách bằng dấu chấm. Mỗi số không có chữ số 0 thừa ở đầu.
+Số lượng là số thập phân không dấu từ 0 đến 4.294.967.295. Server lấy danh
+sách tại một thời điểm, xếp
 các dòng theo giá trị ID tăng dần và chỉ trả một dòng cho mỗi peer
 khớp. Peer có thể ngừng chia sẻ sau khi server đã lập danh sách.
 
@@ -272,13 +277,13 @@ chọn mã phản hồi. Bên tải nhận mã số ghi trong cột **Response**
 | Response | Khi nào peer trả về |
 | --- | --- |
 | Không có response | Không thiết lập được socket peer đã chấp nhận. Peer đóng socket. |
-| `400` | Request vượt 781 byte trước LF. Peer cố gửi mã rồi đóng socket. |
+| `400` | Request vượt 781 byte trước LF, kể cả khi LF chưa tới. Peer cố gửi mã rồi đóng socket. |
 | Không có response | Peer gặp EOF, timeout hoặc lỗi đọc trước khi nhận đủ request. Peer đóng socket. Lỗi cấp phát bộ đệm dòng cũng làm đóng socket. |
 | `400` | Dòng chỉ kết thúc bằng LF hoặc sai định dạng, dùng lệnh khác `GET`, thiếu hoặc thừa đối số, ID chủ file không hợp lệ, hoặc tên file mã hóa sai. |
 | `409` | Request hợp lệ nhưng ID gửi lên khác ID của bên gửi file. Peer kiểm tra ID trước khi tra tên file, kể cả khi bên gửi chưa đăng nhập. |
 | `404` | Tên file không có mục chia sẻ local đang hoạt động. Điều này bao gồm mục còn chờ chia sẻ, mục đã bị gỡ và trường hợp bên gửi chưa đăng nhập. Thao tác mở file trả `ENODATA` cũng trả mã này và giữ nguyên trạng thái chia sẻ. |
 | `404` | Peer không mở được file đã chia sẻ dưới dạng file thường có thể đọc. File bị mất, đường dẫn sai, thành phần cuối là symlink, bị từ chối truy cập hoặc nguồn không phải file thường thuộc trường hợp này nếu bước mở hoặc kiểm tra trả `ENOENT`, `ENOTDIR`, `ELOOP`, `EINVAL`, `EACCES` hoặc `EPERM`. Nếu mục gặp lỗi vẫn khớp với lần chia sẻ hiện tại, peer chuyển mục về trạng thái chờ và xếp `REPORT` của chủ file để gửi. |
-| `503` | Không mở hoặc kiểm tra được file vì lý do khác, không tạo được bộ theo dõi file, không khởi tạo được phép băm cục bộ hoặc không lấy được kích thước ban đầu không âm. Mục chia sẻ vẫn hoạt động. |
+| `503` | Không mở hoặc kiểm tra được file vì lý do khác, hoặc lỗi khi chuẩn bị truyền file đã mở. Bước chuẩn bị gồm tạo bộ theo dõi file, khởi tạo phép băm cục bộ và đọc lại metadata để lấy kích thước ban đầu không âm. Mục chia sẻ vẫn hoạt động. |
 | `200` rồi đến các frame dữ liệu | Bên gửi đã mở file, tạo bộ theo dõi, khởi tạo phép băm và lấy được kích thước ban đầu. Peer bắt đầu truyền file. |
 
 Với các mã lỗi, bên gửi cố gửi mã rồi đóng socket. Khi lỗi nguồn làm
@@ -305,10 +310,12 @@ văn và phân biệt hoa thường.
 
 `length` là số thập phân không dấu. Payload có thể chứa bất kỳ byte
 nào. Không có ký tự phân cách sau payload, trường tổng kích thước,
-checksum hay ACK. Bên gửi truyền tối đa kích thước ban đầu của file và
-đưa các byte cuối vào frame cuối. Kích thước mỗi frame có thể thay đổi
-khi lần đọc trả về ít byte hơn số byte yêu cầu. Với kích thước ban đầu
-bằng 0, thao tác đọc thử một byte phải trả EOF.
+checksum hay ACK. Peer kiểm thử có thể gửi toàn bộ nội dung trong các
+frame dữ liệu rồi kết thúc bằng `<end> 0\r\n`. Client gửi tối đa kích
+thước ban đầu của file và đặt khối byte cuối vào frame cuối. Kích thước
+mỗi frame có thể thay đổi khi lần đọc trả về ít byte hơn số byte yêu cầu.
+Với kích thước ban đầu bằng 0, thao tác đọc thử một byte phải trả EOF.
+Bên gửi đóng socket sau payload cuối.
 
 Trước `<end>`, bên gửi tính SHA-256 của dữ liệu truyền, kể cả khối cuối
 đang giữ trong bộ đệm, rồi so với SHA-256 tính khi đọc lại cùng file
@@ -349,3 +356,21 @@ cùng tên.
   xóa kết quả tìm kiếm và ngừng lượt gửi mới. Khởi động cần `HELLO`
   nhận `200`. `REPORT` chỉ chấp nhận `200` đơn lẻ. Sau lỗi khởi động
   hoặc mất kết nối control, cần khởi động lại client để kết nối lại.
+
+## Ví dụ trao đổi thông điệp
+
+Bên gửi có file đọc được tên `my notes.txt` chứa đúng năm byte `hello`.
+Hai client kết nối tới server từ `127.0.0.1`, dùng chung tài khoản và có
+ID khác nhau. Mỗi dòng ghi đầy đủ các byte của request và response.
+Kết nối peer chỉ mở khi thực hiện `GET`.
+
+| Kết nối | Request | Response |
+| --- | --- | --- |
+| Bên gửi → server | `HELLO 20 9020\r\n` | `200\r\n` |
+| Bên gửi → server | `REGISTER alice Pass1234\r\n` | `200\r\n` |
+| Bên gửi → server | `LOGIN alice Pass1234\r\n` | `200\r\n` |
+| Bên gửi → server | `SHARE 20 my%20notes.txt\r\n` | `200\r\n` |
+| Bên tải → server | `HELLO 10 9010\r\n` | `200\r\n` |
+| Bên tải → server | `LOGIN alice Pass1234\r\n` | `200\r\n` |
+| Bên tải → server | `SEARCH my%20notes.txt\r\n` | `200 1\r\n20 127.0.0.1 9020\r\n` |
+| Bên tải → `127.0.0.1:9020` | `GET 20 my%20notes.txt\r\n` | `200\r\n<end> 5\r\nhello` |

@@ -38,10 +38,14 @@ class FileProtocolTests(unittest.TestCase):
     def search(self, client, filename="notes.txt"):
         header = client.command(f"SEARCH {filename}")
         self.assertRegex(header, rb"^200 [0-9]+$")
-        results = [client.line().split() for _ in range(int(header.split()[1]))]
-        for record in results:
-            self.assertEqual(len(record), 3)
-            self.assertEqual(record[1], b"127.0.0.1")
+        results = []
+        for _ in range(int(header.split()[1])):
+            row = client.line()
+            self.assertRegex(row, rb"^[0-9]+ 127\.0\.0\.1 [0-9]+$")
+            record = row.split(b" ")
+            self.assertLessEqual(int(record[0]), 4294967295)
+            self.assertIn(int(record[2]), range(1, 65536))
+            results.append(record)
         ids = [int(record[0]) for record in results]
         self.assertEqual(ids, sorted(set(ids)))
         return results
@@ -81,6 +85,8 @@ class FileProtocolTests(unittest.TestCase):
         self.assertEqual(backup.command("SHARE 30 notes.txt"), b"200")
         both = self.search(self.viewer)
         self.assertEqual(len(both), 2)
+        self.assertEqual(self.viewer.command("REPORT 99 missing.txt"), b"200")
+        self.assertEqual(self.search(self.viewer), both)
         for _ in range(2):
             self.assertEqual(self.viewer.command("REPORT 20 notes.txt"), b"200")
             self.assertEqual(self.search(self.viewer), both)
@@ -135,7 +141,8 @@ class FileProtocolTests(unittest.TestCase):
         self.assertEqual([int(row[0]) for row in self.search(self.viewer)], [20])
 
     def test_encoded_filename_and_maximum_length(self):
-        for name in ("my%20notes.txt", "100%25.txt", "a%2Bb.txt", "b%C3%A1o%20c%C3%A1o.txt", "%20" * 255):
+        for name in ("my%20notes.txt", "100%25.txt", "a%2Bb.txt", "b%C3%A1o%20c%C3%A1o.txt",
+                     "%FF", "%252F", "%20" * 255):
             self.assertEqual(self.owner.command(f"SHARE 20 {name}"), b"200")
             self.assertEqual(self.search(self.viewer, name)[0][0], b"20")
             self.assertEqual(self.owner.command(f"UNSHARE {name}"), b"200")

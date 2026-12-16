@@ -308,6 +308,16 @@ class ServerTests(unittest.TestCase):
         self.assertIn("command=LOGIN result=200 username=" + username + "\n", log)
         self.assertNotIn(password, log)
 
+    def test_account_commands_at_control_line_limit(self):
+        server = self.start()
+        username = "alice"
+        password = "!" * (65525 - len(username))
+        with server.connect() as client:
+            self.register(client, username, password)
+            self.assertEqual(client.command("HELLO 1 9001"), b"200")
+            self.assertEqual(client.command(f"LOGIN {username} {password}!!!"), b"401")
+            self.login(client, username, password)
+
     def test_client_id_and_port_validation(self):
         server = self.start()
         for client_id, port in (("0", "1"), ("4294967295", "65535"), ("0001", "00080")):

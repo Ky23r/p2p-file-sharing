@@ -102,12 +102,14 @@ adds a full read per successful transfer. No digest travels over TCP.
 
 When the peer connection or transfer fails, the downloader attempts
 `REPORT <owner-id> <filename>` if its control session is usable. The server
-logs a report about another peer and keeps that peer's listing. A report
-from the owner removes the owner's listing. If the uploader detects that
-its source has become unavailable or changed during an upload, it can mark
-the entry `pending` and report the failure. The owner can restore the file
-and run `share PATH` again. `unshare NAME` removes the saved entry.
-Local file and resource errors and cancellation do not trigger reports.
+attempts to log accepted reports. A report about another peer leaves its
+listing in place. A report from the owner removes the owner's listing for
+that filename. If the uploader detects that its source has become
+unavailable or changed during an upload, it can mark the entry `pending`
+and report the failure. The owner can restore the file and run `share PATH`
+again. `unshare NAME` removes the saved entry.
+Cancellation, local file errors and peer-connect errors `EMFILE`, `ENFILE`,
+`ENOMEM` and `ENOBUFS` do not trigger downloader reports.
 Downloads cannot use the paths of the ID file, catalog or catalog lock,
 even if one disappears. A separate download directory allows those names.
 
@@ -119,7 +121,7 @@ even if one disappears. A separate download directory allows those names.
 | `src/server/` | Control server, accounts, session index, and service log |
 | `src/common/`, `include/` | Shared protocol parsing and buffered TCP I/O |
 | `data/server/` | Default account and log location |
-| `docs/` | Protocol, error handling, and task assignments |
+| `docs/` | Protocol specification and task assignments in English and Vietnamese |
 | `tests/` | Client and server test suites |
 | `Makefile` | Builds `server` and `client` |
 
@@ -127,6 +129,5 @@ even if one disappears. A separate download directory allows those names.
 
 - [Protocol specification](docs/PROTOCOL.md) defines the wire commands,
   reply codes, and session and transfer flows.
-- [Error handling](docs/ERROR_HANDLING.md) covers failures and recovery.
 - [Task assignments](docs/TASK_ASSIGNMENTS.md) lists team responsibilities and
   completion status.

@@ -14,7 +14,7 @@ Phụ trách thiết lập dự án, Makefile, server và phần xử lý TCP d�
 | Đăng nhập và quản lý phiên | 2 | Hoàn tất | Kích hoạt endpoint đã khai báo khi đăng nhập. Đăng xuất giải phóng ID và gỡ các mục chia sẻ của phiên, nhưng vẫn giữ endpoint. Ngắt kết nối thì xóa cả endpoint. |
 | Lưu thông tin hoạt động của client | 1 | Hoàn tất | Giữ địa chỉ, cổng và danh sách file chia sẻ trong bộ nhớ. Lưu sự kiện kết nối và xử lý yêu cầu ra đĩa. |
 | Tìm file theo tên | 1 | Hoàn tất | Tìm theo đúng tên file, trả về ID, địa chỉ IPv4 và cổng của những peer khác đang đăng nhập và chia sẻ tên đó. |
-| Ghi log dịch vụ | 1 | Hoàn tất | Ghi thời điểm khởi động, dừng dịch vụ, sự kiện kết nối và kết quả xử lý yêu cầu theo UTC. Với `REPORT` hợp lệ từ client đã đăng nhập, log có ID của client gửi báo cáo, ID chủ file và tên file. |
+| Ghi log dịch vụ | 1 | Hoàn tất | Ghi thời điểm khởi động, dừng dịch vụ, sự kiện kết nối và kết quả xử lý yêu cầu theo UTC. Dòng log cho `REPORT` được chấp nhận có ID của client gửi báo cáo, ID chủ file và tên file. |
 | **Tổng** | **10** | | |
 
 ## Nguyễn Đức Thắng (20235998)
@@ -25,8 +25,8 @@ tiếp giữa các peer.
 | Công việc | Điểm | Trạng thái | Phần đã triển khai |
 | --- | ---: | --- | --- |
 | Xử lý socket trên client | 2 | Hoàn tất | Mở kết nối control tới server, kết nối tới peer để tải file và lắng nghe yêu cầu tải từ peer khác. |
-| Gửi ID và cổng lắng nghe | 1 | Hoàn tất | Lưu ID ngẫu nhiên 32 bit không dấu trong `config.txt`. Gửi ID và cổng nhận yêu cầu tải bằng `HELLO` khi khởi động. |
-| Đăng ký chia sẻ file | 2 | Hoàn tất | Lưu tên và đường dẫn trong `index.txt`. Gửi `SHARE <id> <filename>` để đăng ký với server và đăng ký lại các file vẫn đọc được sau khi đăng nhập. |
+| Gửi ID và cổng lắng nghe | 1 | Hoàn tất | Tạo và lưu ID 32 bit không dấu khi chưa có `config.txt`. Khi khởi động, `HELLO` gửi ID đã lưu và cổng lắng nghe. |
+| Đăng ký chia sẻ file | 2 | Hoàn tất | Lưu tên và đường dẫn trong `index.txt`. Khi đã đăng nhập, client gửi `SHARE <id> <filename>` để đăng ký với server. Sau khi đăng nhập, client đăng ký lại các file đã lưu còn đọc được. |
 | Hủy chia sẻ file | 2 | Hoàn tất | Xóa mục trong danh mục local và gửi `UNSHARE` khi đã đăng nhập. File nguồn vẫn nằm trên đĩa. |
 | Truyền file trực tiếp | 3 | Hoàn tất | Bên gửi kiểm tra ID chủ file và gửi các frame. Bên tải giữ nguyên file đích đã có, cố dọn file tải dở và báo lỗi peer khi phiên control còn dùng được. Báo cáo của chủ file gỡ mục chia sẻ tương ứng của chính chủ file. |
 | **Tổng** | **10** | | |
@@ -35,4 +35,4 @@ tiếp giữa các peer.
 
 Hai thành viên đã hoàn tất giao thức và tích hợp client với server.
 
-Xem thêm [giao thức P2P](PROTOCOL.vi.md) và [hướng dẫn xử lý lỗi](ERROR_HANDLING.vi.md).
+Xem thêm [giao thức P2P](PROTOCOL.vi.md).

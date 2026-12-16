@@ -112,7 +112,7 @@ Registration is allowed before `HELLO`.
 | `500` | The server cannot allocate the account record, generate a salt or hash the password. |
 | `500` | The account store is unusable when the server checks again before saving the record. |
 | `409` | Another request registered the same username while the server was preparing this record. |
-| `500` | The server could not write or sync the new record. It attempts to undo the write. If that also fails, later account requests that reach the store return `500`. |
+| `500` | The server could not append or sync the new record. If writing or syncing fails, it attempts to undo the write. If that also fails, later account requests that reach the store return `500`. |
 | `200` | The account was created and synced to disk. The client remains logged out. |
 
 ### LOGIN — Sign in
@@ -172,9 +172,10 @@ this connection's endpoint. Different clients can share the same name.
 | `500` | The server cannot allocate a new listing. |
 | `200` | The server adds the filename to this connection's shares. |
 
-The client saves the local entry and reads one byte before sending
-`SHARE`. The read must return EOF for a zero-byte file and one byte
-otherwise. It serves a new share after receiving `200`. Rejecting a repeat
+The CLI saves the resolved file path and uses its basename. When logged in,
+the client reads one byte from that path before sending `SHARE`.
+The read must return EOF for a zero-byte file and one byte otherwise.
+The client serves a new share after receiving `200`. Rejecting a repeat
 `SHARE` leaves any earlier publication in place while the control connection
 remains usable.
 The server does not check the file on the client's disk.
@@ -193,10 +194,12 @@ sender from the control connection.
 | --- | --- |
 | `400` | The request has a missing or extra argument, an invalid owner ID, or an invalid encoded filename. |
 | `401` | The arguments are valid, but the sender is logged out. |
-| `200` | The supplied owner ID differs from the sender's own ID. The server records the report and leaves all listings intact, whether or not it can find that owner or filename. |
-| `200` | The sender uses its own ID. The server records the report and removes that filename from the sender's shares if present. It still returns `200` if the listing was already absent. |
+| `200` | The supplied owner ID differs from the sender's own ID. The server leaves all listings intact, whether or not it can find that owner or filename. |
+| `200` | The sender uses its own ID. The server removes that filename from the sender's shares if present. It still returns `200` if the listing was already absent. |
 
 The server accepts a report without requiring a prior `SEARCH` or `GET`.
+It attempts to log accepted reports. A log write failure has no effect
+on the reply or the share list.
 
 ### UNSHARE — Remove a file from sharing
 
@@ -212,7 +215,8 @@ shares.
 | `200` | This connection shares the filename. The server removes its listing. |
 | `200` | The client is logged in but this connection does not share the filename. There is nothing to remove from this connection. Other clients' listings stay available. |
 
-The CLI command `unshare NAME` removes the saved entry first. A retry
+The CLI command `unshare NAME` removes the saved entry first. The client
+sends `UNSHARE` over TCP only while logged in. A retry
 of `share PATH` can also trigger `UNSHARE` if the client can resolve the
 parent directory and confirm that the exact advertised path is missing.
 In that case the client keeps the saved entry as `pending` for recovery.
@@ -241,10 +245,11 @@ tells the client how many rows to read. A count of 0 ends the response.
 Errors return only their numeric code followed by CRLF.
 
 Each result row has the format `<id> <IPv4> <port>\r\n`. `id` is the
-peer's ID, `IPv4` is the source address of its control connection in
-dotted-decimal IPv4 notation, and `port` is its announced listening port.
-The count is an unsigned
-decimal from 0 to 4,294,967,295. The server captures all results together
+peer's ID, `IPv4` is the source address of its control connection, and
+`port` is its announced listening port. Write `IPv4` as four decimal
+octets from 0 to 255 separated by dots, with no leading zeros in an octet.
+The count is an unsigned decimal from 0 to 4,294,967,295.
+The server captures all results together
 and lists them by increasing numeric ID, once per matching peer. A peer
 may stop sharing after the server has built the list.
 
@@ -272,13 +277,13 @@ in the response column.
 | Response | When it is sent |
 | --- | --- |
 | No response | Setting up the accepted peer socket fails. The peer closes it. |
-| `400` | The request exceeds 781 bytes before LF. The peer attempts to send the code, then closes. |
+| `400` | The request exceeds 781 bytes before LF, even if LF has yet to arrive. The peer attempts to send the code, then closes. |
 | No response | The peer reaches EOF, times out or encounters a read error before receiving a complete request. It closes the socket. A line-buffer allocation failure also closes the socket. |
 | `400` | The request ends in bare LF, is otherwise malformed, uses a command other than `GET`, has a missing or extra argument, or has an invalid owner ID or encoded filename. |
 | `409` | The request is valid, but the supplied ID differs from the uploader's ID. The peer checks this before looking up the file, even when it is logged out. |
 | `404` | There is no active local share for that name. This includes a pending or withdrawn share and a logged-out uploader. An open error of `ENODATA` also returns this code without changing share state. |
 | `404` | The uploader cannot open the shared file as a readable regular file. Missing files, invalid paths, final symlinks, access denials and non-regular files fall here when the source check returns `ENOENT`, `ENOTDIR`, `ELOOP`, `EINVAL`, `EACCES` or `EPERM`. If the failing share still matches the current publication, the uploader marks it pending and queues an owner `REPORT`. |
-| `503` | The source cannot be opened or checked for another reason, or the uploader cannot start its file watch, initialize its local digest or obtain a nonnegative initial size. The share stays active. |
+| `503` | The source cannot be opened or checked for another reason, or the uploader cannot prepare the opened file for streaming. Preparation includes starting the file watch, initializing the local digest and reading metadata again to obtain a nonnegative initial size. The share stays active. |
 | `200` followed by file frames | The uploader opened the file, started the watch, initialized the digest and obtained the initial size. It starts streaming the file. |
 
 For any error code, the uploader attempts to send the code and closes
@@ -304,9 +309,11 @@ The tags `<data>` and `<end>` are literal and case-sensitive.
 
 `length` is unsigned decimal. Payload can contain any byte. There is no
 separator after a payload, total size field, checksum or acknowledgment.
-The uploader sends at most the initial file size and puts its last block
-in the final frame. Frame boundaries can vary with short reads. A source
-with an initial size of zero must return EOF on a one-byte read.
+A test peer can put all file bytes in data frames and finish with
+`<end> 0\r\n`. The shipped uploader sends at most the initial file size
+and puts its last block in the final frame. Frame boundaries can vary
+with short reads. A source with an initial size of zero must return EOF
+on a one-byte read. The uploader closes the socket after the final payload.
 
 Before `<end>` the uploader compares the SHA-256 digest of the payload
 bytes, including the buffered last block, with a second pass over the
@@ -346,3 +353,21 @@ older transfer cannot invalidate a newer publication of the same name.
   connection, clears results and disables new uploads. Startup requires
   `HELLO` to receive `200`, and `REPORT` accepts only bare `200`. Failed
   startup or control loss requires restarting the client to reconnect.
+
+## Example exchange
+
+The uploader has a readable file named `my notes.txt` containing the
+five bytes `hello`. Both clients connect to the server from `127.0.0.1`
+and use the same account with different IDs. Each row shows the complete
+request and response bytes. The peer connection opens only for `GET`.
+
+| Connection | Request | Response |
+| --- | --- | --- |
+| Uploader → server | `HELLO 20 9020\r\n` | `200\r\n` |
+| Uploader → server | `REGISTER alice Pass1234\r\n` | `200\r\n` |
+| Uploader → server | `LOGIN alice Pass1234\r\n` | `200\r\n` |
+| Uploader → server | `SHARE 20 my%20notes.txt\r\n` | `200\r\n` |
+| Downloader → server | `HELLO 10 9010\r\n` | `200\r\n` |
+| Downloader → server | `LOGIN alice Pass1234\r\n` | `200\r\n` |
+| Downloader → server | `SEARCH my%20notes.txt\r\n` | `200 1\r\n20 127.0.0.1 9020\r\n` |
+| Downloader → `127.0.0.1:9020` | `GET 20 my%20notes.txt\r\n` | `200\r\n<end> 5\r\nhello` |

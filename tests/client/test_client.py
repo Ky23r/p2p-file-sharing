@@ -390,6 +390,24 @@ class ClientFileTests(unittest.TestCase):
         client.expect("Downloaded file.bin")
         self.assertEqual((client.directory / "file.bin").read_bytes(), contents)
 
+    def test_download_accepts_maximum_frame_sizes_and_empty_final_payload(self):
+        client = self.client()
+        client.login()
+        block = bytes(range(256)) * 256
+        for name, final_header, final_payload in (
+                ("full-final.bin", b"<end> 65536\r\n", block),
+                ("empty-final.bin", b"<end> 000\r\n", b"")):
+            with self.subTest(name=name):
+                response = b"200\r\n<data> 065536\r\n" + block + final_header + final_payload
+                peer = PeerFixture(response, wait_for_client=True)
+                self.addCleanup(peer.close)
+                self.server.search_response = f"200 0001\r\n090 127.0.0.1 0{peer.port}\r\n".encode()
+                self.search(client, name)
+                client.send("download 1")
+                client.expect("Downloaded " + name)
+                self.assertTrue(peer.client_closed.wait(1))
+                self.assertEqual((client.directory / name).read_bytes(), block + final_payload)
+
     def test_short_final_block_not_published_even_for_encoded_name(self):
         client = self.client()
         client.login()
@@ -421,6 +439,7 @@ class ClientFileTests(unittest.TestCase):
             (header + b"<end> 4\nabcd", "transfer failed"),
             (header + b"<end> 4\x00\r\nabcd", "transfer failed"),
             (header + b"<unknown> 4\r\nabcd", "transfer failed"),
+            (header + b"<END> 4\r\nabcd", "transfer failed"),
             (header + b"x" * 4097, "transfer failed"),
             (b"200 3 CHUNKED\r\n<end> 3\r\nabc", "transfer failed"),
             (b"200 4\r\nabcd", "transfer failed"),
@@ -608,6 +627,10 @@ class ClientFileTests(unittest.TestCase):
 
     def test_upload_validates_get_owner_name_and_framing(self):
         client = self.client()
+        self.server.wait_for_request(f"HELLO 1 {client.peer_port}\r\n".encode())
+        self.assertEqual(self.peer_get(client, "file.bin"), b"404\r\n")
+        self.assertEqual(self.peer_get(client, "file.bin", b"GET 2 file.bin\r\n"), b"409\r\n")
+        self.assertEqual(self.peer_get(client, "file.bin", b"GET 2 %2F\r\n"), b"400\r\n")
         client.login()
         self.share(client, "file.bin", b"data")
         self.assertEqual(self.peer_get(client, "file.bin", b"GET 2 file.bin\r\n"), b"409\r\n")
@@ -635,6 +658,7 @@ class ClientFileTests(unittest.TestCase):
         self.assertEqual(len(request + b"\r\n"), 782)
         self.assertEqual(self.peer_get(client, longest, request + b"\r\n"), single_frame_reply(b"data"))
         self.assertEqual(self.peer_get(client, longest, request + b"a\r\n"), b"400\r\n")
+        self.assertEqual(self.peer_get(client, longest, request + b"aa"), b"400\r\n")
 
     def test_get_opens_current_contents_without_requiring_another_share(self):
         client = self.client()
@@ -666,6 +690,7 @@ class ClientFileTests(unittest.TestCase):
                      two + row + row, two + row + search_row(9, 9001),
                      one + b"90 127.0.0.1\r\n",
                      one + row.replace(b"127.0.0.1", b"999.1.1.1"),
+                     one + row.replace(b"127.0.0.1", b"127.00.0.1"),
                      one + row.replace(b"9001", b"0"), one + row.replace(b"9001", b"9001 extra"),
                      one + row.replace(b"90 ", b"4294967296 "),
                      one + row.replace(b"9001", b"65536"),
@@ -689,6 +714,14 @@ class ClientFileTests(unittest.TestCase):
         self.server.close_after_search = True
         client.send("search file.bin")
         client.expect(None)
+        self.assertEqual(client.process.wait(timeout=5), 1)
+
+    def test_search_rejects_out_of_range_count_before_reading_rows(self):
+        client = self.client()
+        client.login()
+        self.server.search_response = b"200 4294967296\r\n"
+        client.send("search file.bin")
+        client.expect(None, timeout=3)
         self.assertEqual(client.process.wait(timeout=5), 1)
 
     def test_search_server_error_preserves_control_session(self):
