@@ -1,25 +1,56 @@
+/**
+ * @file auth.h
+ * @brief Declares the server account store and authentication operations.
+ */
+
 #ifndef P2P_AUTH_H
 #define P2P_AUTH_H
 
 #include <pthread.h>
 #include <stdbool.h>
 
-typedef struct account account;
+typedef struct AccountRecord AccountRecord;
 typedef struct {
     pthread_mutex_t mutex;
-    account *accounts;
+    AccountRecord *accounts;
     int fd;
     bool healthy;
-} auth_store;
+} AuthStore;
 
 enum auth_result { AUTH_OK, AUTH_INVALID, AUTH_USER_EXISTS, AUTH_BAD_CREDENTIALS, AUTH_ERROR };
-/* Exclusive lifetime lock; 0600 regular file owned by this effective UID.
- * Missing file is created; missing parent or invalid records fail closed.
- * init/destroy run outside worker lifetime. Failure sets errno.
+
+/**
+ * @brief Opens, locks, and loads the account database.
+ * @param[out] store Store initialized on success.
+ * @param path Account database path.
+ * @return 0 on success or -1 with errno set.
+ * @note Holds an exclusive lock on a mode 0600 regular file owned by the
+ * effective user. Invalid records or a missing parent cause startup failure.
  */
-int auth_init(auth_store *store, const char *path);
-void auth_destroy(auth_store *store);
-enum auth_result auth_register(auth_store *store, const char *username, const char *password);
-enum auth_result auth_login(auth_store *store, const char *username, const char *password);
+int auth_init(AuthStore *store, const char *path);
+
+/**
+ * @brief Releases account records, the database, and its mutex.
+ * @param store Initialized store with no active users.
+ */
+void auth_destroy(AuthStore *store);
+
+/**
+ * @brief Registers one username and commits its password record to disk.
+ * @param store Active account store.
+ * @param username Requested username.
+ * @param password Validated password token.
+ * @return The registration outcome.
+ */
+enum auth_result auth_register(AuthStore *store, const char *username, const char *password);
+
+/**
+ * @brief Verifies an account password against the stored digest.
+ * @param store Active account store.
+ * @param username Requested username.
+ * @param password Supplied password token.
+ * @return The authentication outcome.
+ */
+enum auth_result auth_login(AuthStore *store, const char *username, const char *password);
 
 #endif

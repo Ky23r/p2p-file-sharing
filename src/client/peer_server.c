@@ -1,3 +1,8 @@
+/**
+ * @file peer_server.c
+ * @brief Serves file requests through a bounded pool of upload workers.
+ */
+
 #include "peer_server.h"
 #include "net_io.h"
 #include "protocol.h"
@@ -26,7 +31,7 @@ typedef struct {
 
 struct PeerServer {
     int listener;
-    uint32_t owner;
+    uint32_t owner_id;
     int stop[2];
     pthread_mutex_t mutex;
     bool stopping;
@@ -35,7 +40,7 @@ struct PeerServer {
     UploadWorker workers[UPLOAD_WORKERS];
 };
 
-int open_peer_listener(uint16_t port)
+int peer_server_open_listener(uint16_t port)
 {
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0)
@@ -58,28 +63,43 @@ int open_peer_listener(uint16_t port)
     return -1;
 }
 
-/* Two writes can have identical timestamps. Watch the already opened inode
- * for the duration of this GET, even if the path is replaced meanwhile. */
-static int watch_source(int source)
+/**
+ * @brief Sets up an inotify watch on an already open inode.
+ * @param source_fd Open source descriptor.
+ * @return An owned watch descriptor, or -1 on failure.
+ * @note Two writes can have identical timestamps. Watch the already opened
+ * inode for the duration of this GET, even if the path is replaced meanwhile.
+ */
+static int watch_source_file(int source_fd)
 {
-    int events = inotify_init1(IN_CLOEXEC);
-    if (events < 0)
+    int watch_fd = inotify_init1(IN_CLOEXEC);
+    if (watch_fd < 0)
         return -1;
     char path[48];
-    snprintf(path, sizeof(path), "/proc/self/fd/%d", source);
-    if (inotify_add_watch(events, path, IN_MODIFY | IN_ATTRIB | IN_MOVE_SELF | IN_DELETE_SELF) < 0) {
-        close(events);
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", source_fd);
+    if (inotify_add_watch(watch_fd, path, IN_MODIFY | IN_ATTRIB | IN_MOVE_SELF | IN_DELETE_SELF) < 0) {
+        close(watch_fd);
         return -1;
     }
-    return events;
+    return watch_fd;
 }
 
 enum source_check { SOURCE_UNCHANGED, SOURCE_CHANGED, CHECK_INTERRUPTED };
 
-/* A writable mapping can change data without an inotify event or a new
- * timestamp. Compare the bytes framed for this GET with a second read of
- * the same open file. Neither digest is sent or stored in the catalog. */
-static enum source_check verify_source(int source, int events, int peer,
+/**
+ * @brief Checks the opened source again before sending the final frame.
+ * @param source_fd Open source descriptor.
+ * @param watch_fd inotify descriptor for the source.
+ * @param peer_fd Socket serving this GET.
+ * @param initial Metadata obtained before reading the source.
+ * @param[in,out] digest Digest context containing the bytes framed for this
+ * GET.
+ * @return Whether the source is unchanged, changed, or could not be verified.
+ * @note A writable mapping can change data without an inotify event or a new
+ * timestamp. Compare the bytes framed for this GET with a second read of the
+ * same open file. Neither digest is sent or stored in the catalog.
+ */
+static enum source_check verify_source_contents(int source_fd, int watch_fd, int peer_fd,
                                        const struct stat *initial, EVP_MD_CTX *digest)
 {
     unsigned char sent[EVP_MAX_MD_SIZE], reread[EVP_MAX_MD_SIZE];
@@ -89,7 +109,7 @@ static enum source_check verify_source(int source, int events, int peer,
         return CHECK_INTERRUPTED;
 
     unsigned char buffer[FILE_CHUNK_MAX];
-    struct pollfd pending[] = {{events, POLLIN, 0}, {peer, 0, 0}};
+    struct pollfd pending[] = {{watch_fd, POLLIN, 0}, {peer_fd, 0, 0}};
     off_t offset = 0;
     for (;;) {
         /* Stop promptly on a known change or socket shutdown, including
@@ -108,7 +128,7 @@ static enum source_check verify_source(int source, int events, int peer,
             break;
         off_t left = initial->st_size - offset;
         size_t wanted = left < (off_t)sizeof(buffer) ? (size_t)left : sizeof(buffer);
-        ssize_t n = pread(source, buffer, wanted, offset);
+        ssize_t n = pread(source_fd, buffer, wanted, offset);
         if (n < 0 && errno == EINTR)
             continue;
         if (n <= 0)
@@ -119,7 +139,7 @@ static enum source_check verify_source(int source, int events, int peer,
     }
 
     struct stat current;
-    if (fstat(source, &current) != 0 || EVP_DigestFinal_ex(digest, reread, &reread_size) != 1)
+    if (fstat(source_fd, &current) != 0 || EVP_DigestFinal_ex(digest, reread, &reread_size) != 1)
         return CHECK_INTERRUPTED;
     if (initial->st_size != current.st_size ||
         initial->st_mtim.tv_sec != current.st_mtim.tv_sec ||
@@ -131,17 +151,26 @@ static enum source_check verify_source(int source, int events, int peer,
     return SOURCE_UNCHANGED;
 }
 
-static void send_file(int peer, int source, int events, SharedIndex *index,
+/**
+ * @brief Streams the file and sends the final frame only after verification.
+ * @param peer_fd Socket serving this GET.
+ * @param source_fd Open source descriptor.
+ * @param watch_fd inotify descriptor for the source.
+ * @param index Catalog to notify if the source becomes invalid.
+ * @param name Decoded basename being served.
+ * @param generation Publication generation seen when opening the source.
+ */
+static void send_file_frames(int peer_fd, int source_fd, int watch_fd, SharedIndex *index,
                       const char *name, uint64_t generation)
 {
     struct stat initial;
     EVP_MD_CTX *digest = EVP_MD_CTX_new();
     if (digest == NULL || EVP_DigestInit_ex(digest, EVP_sha256(), NULL) != 1 ||
-        fstat(source, &initial) != 0 || initial.st_size < 0) {
-        (void)send_status(peer, STATUS_UNAVAILABLE);
+        fstat(source_fd, &initial) != 0 || initial.st_size < 0) {
+        (void)net_send_status(peer_fd, STATUS_UNAVAILABLE);
         goto done;
     }
-    if (send_status(peer, STATUS_OK) < 0)
+    if (net_send_status(peer_fd, STATUS_OK) < 0)
         goto done;
 
     /* Serve the file opened by GET. Withhold <end> if it changes during the read. */
@@ -152,7 +181,7 @@ static void send_file(int peer, int source, int events, SharedIndex *index,
         ssize_t bytes;
         do {
             /* A zero-length read cannot prove EOF for an apparently empty source. */
-            bytes = read(source, chunk, wanted == 0 ? 1 : wanted);
+            bytes = read(source_fd, chunk, wanted == 0 ? 1 : wanted);
         } while (bytes < 0 && errno == EINTR);
         if (bytes < 0 || (uint64_t)bytes > remaining || (bytes == 0 && remaining != 0)) {
             shared_index_invalidate(index, name, generation);
@@ -162,7 +191,7 @@ static void send_file(int peer, int source, int events, SharedIndex *index,
             break;
         remaining -= (uint64_t)bytes;
         if (remaining == 0) {
-            enum source_check check = verify_source(source, events, peer, &initial, digest);
+            enum source_check check = verify_source_contents(source_fd, watch_fd, peer_fd, &initial, digest);
             if (check == SOURCE_CHANGED)
                 shared_index_invalidate(index, name, generation);
             if (check != SOURCE_UNCHANGED)
@@ -171,14 +200,19 @@ static void send_file(int peer, int source, int events, SharedIndex *index,
         char header[32];
         int length = snprintf(header, sizeof(header), "%s %zd" CRLF,
                               remaining == 0 ? FILE_END_TAG : FILE_DATA_TAG, bytes);
-        if (send_all(peer, header, (size_t)length) < 0 ||
-            send_all(peer, chunk, (size_t)bytes) < 0)
+        if (net_send_all(peer_fd, header, (size_t)length) < 0 ||
+            net_send_all(peer_fd, chunk, (size_t)bytes) < 0)
             break;
     } while (remaining != 0);
 done:
     EVP_MD_CTX_free(digest);
 }
 
+/**
+ * @brief Maps a source open error to a peer reply.
+ * @param error Error from the catalog open.
+ * @return STATUS_NOT_FOUND or STATUS_UNAVAILABLE.
+ */
 static int source_error_status(int error)
 {
     switch (error) {
@@ -195,50 +229,60 @@ static int source_error_status(int error)
     }
 }
 
-static void serve_file(int fd, PeerServer *server)
+/**
+ * @brief Processes one GET request on an accepted peer socket.
+ * @param fd Socket owned by the upload worker.
+ * @param server Peer server with the catalog and expected owner ID.
+ */
+static void serve_get_request(int fd, PeerServer *server)
 {
-    net_reader reader;
+    NetReader reader;
     net_reader_init(&reader, fd);
     char *line = NULL;
     size_t capacity = 0, length;
-    int received = recv_line_bounded(&reader, &line, &capacity, &length, FILE_PEER_LINE_MAX);
+    int received = net_read_line_bounded(&reader, &line, &capacity, &length, FILE_PEER_LINE_MAX);
     char *tokens[3], name[FILE_NAME_CAP];
-    uint64_t owner;
-    const char *command = received == NET_LINE_OK ? protocol_command(line, length) : NULL;
+    uint64_t owner_id;
+    const char *command = received == NET_LINE_OK ? protocol_parse_command(line, length) : NULL;
     bool valid = command != NULL && strcmp(command, CMD_GET) == 0 &&
-                 protocol_tokens(line, length, tokens, 3) == 3 &&
-                 protocol_parse_uint64(tokens[1], UINT32_MAX, &owner) &&
+                 protocol_split_tokens(line, length, tokens, 3) == 3 &&
+                 protocol_parse_uint64(tokens[1], UINT32_MAX, &owner_id) &&
                  protocol_decode_filename(tokens[2], name, sizeof(name));
     free(line);
     if (!valid) {
         if (received == NET_LINE_OK || received == NET_LINE_INVALID || received == NET_LINE_TOO_LONG)
-            (void)send_status(fd, STATUS_BAD_REQUEST);
+            (void)net_send_status(fd, STATUS_BAD_REQUEST);
         return;
     }
-    if (owner != server->owner) {
-        (void)send_status(fd, STATUS_CONFLICT);
+    if (owner_id != server->owner_id) {
+        (void)net_send_status(fd, STATUS_CONFLICT);
         return;
     }
     uint64_t generation;
-    int source = shared_index_open(server->index, name, &generation);
-    if (source < 0) {
+    int source_fd = shared_index_open(server->index, name, &generation);
+    if (source_fd < 0) {
         int status = source_error_status(errno);
         if (status == STATUS_NOT_FOUND && errno != ENODATA)
             shared_index_invalidate(server->index, name, generation);
-        (void)send_status(fd, status);
+        (void)net_send_status(fd, status);
         return;
     }
-    int events = watch_source(source);
-    if (events < 0) {
-        (void)send_status(fd, STATUS_UNAVAILABLE);
+    int watch_fd = watch_source_file(source_fd);
+    if (watch_fd < 0) {
+        (void)net_send_status(fd, STATUS_UNAVAILABLE);
     } else {
-        send_file(fd, source, events, server->index, name, generation);
-        close(events);
+        send_file_frames(fd, source_fd, watch_fd, server->index, name, generation);
+        close(watch_fd);
     }
-    close(source);
+    close(source_fd);
 }
 
-static void *upload_loop(void *argument)
+/**
+ * @brief Accepts and serves peer sockets until the worker is stopped.
+ * @param argument Persistent worker slot owned by the peer server.
+ * @return NULL when the worker exits.
+ */
+static void *upload_worker_main(void *argument)
 {
     UploadWorker *worker = argument;
     PeerServer *server = worker->server;
@@ -264,7 +308,7 @@ static void *upload_loop(void *argument)
         worker->fd = fd;
         pthread_mutex_unlock(&server->mutex);
         if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && net_set_io_timeout(fd) == 0)
-            serve_file(fd, server);
+            serve_get_request(fd, server);
         pthread_mutex_lock(&server->mutex);
         close(fd);
         worker->fd = -1;
@@ -273,14 +317,14 @@ static void *upload_loop(void *argument)
     return NULL;
 }
 
-PeerServer *peer_server_start(int listener, SharedIndex *index, uint32_t owner)
+PeerServer *peer_server_start(int listener, SharedIndex *index, uint32_t owner_id)
 {
     PeerServer *server = calloc(1, sizeof(*server));
     if (server == NULL)
         return NULL;
     server->listener = listener;
     server->index = index;
-    server->owner = owner;
+    server->owner_id = owner_id;
     int error = pthread_mutex_init(&server->mutex, NULL);
     if (error != 0) {
         free(server);
@@ -311,7 +355,7 @@ PeerServer *peer_server_start(int listener, SharedIndex *index, uint32_t owner)
     for (size_t i = 0; i < UPLOAD_WORKERS; ++i) {
         server->workers[i].server = server;
         server->workers[i].fd = -1;
-        error = pthread_create(&server->workers[i].thread, NULL, upload_loop, &server->workers[i]);
+        error = pthread_create(&server->workers[i].thread, NULL, upload_worker_main, &server->workers[i]);
         if (error != 0) {
             peer_server_stop(server);
             pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);

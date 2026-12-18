@@ -1,3 +1,8 @@
+/**
+ * @file auth.c
+ * @brief Validates credentials and persists salted account records.
+ */
+
 #include "auth.h"
 #include "protocol.h"
 
@@ -19,21 +24,34 @@
 #define STRINGIFY_VALUE(x) #x
 #define STRINGIFY(x) STRINGIFY_VALUE(x)
 
-struct account {
+struct AccountRecord {
     unsigned char salt[SALT_SIZE];
     unsigned char hash[HASH_SIZE];
-    struct account *next;
+    struct AccountRecord *next;
     char username[];
 };
 
-static account *find_account(auth_store *store, const char *username)
+/**
+ * @brief Looks up an account by its exact username.
+ * @param store Account store, locked by the caller when it is shared.
+ * @param username Username to look up.
+ * @return A borrowed record, or NULL if no account matches.
+ */
+static AccountRecord *find_account(AuthStore *store, const char *username)
 {
-    for (account *entry = store->accounts; entry != NULL; entry = entry->next)
+    for (AccountRecord *entry = store->accounts; entry != NULL; entry = entry->next)
         if (strcmp(entry->username, username) == 0)
             return entry;
     return NULL;
 }
 
+/**
+ * @brief Derives the password digest with the store's PBKDF2 parameters.
+ * @param password NUL-terminated password.
+ * @param salt Per-account salt.
+ * @param[out] hash Destination for the derived bytes.
+ * @return 0 on success or -1 on failure.
+ */
 static int hash_password(const char *password, const unsigned char salt[SALT_SIZE],
                          unsigned char hash[HASH_SIZE])
 {
@@ -41,7 +59,14 @@ static int hash_password(const char *password, const unsigned char salt[SALT_SIZ
                              HASH_ITERATIONS, EVP_sha256(), HASH_SIZE, hash) == 1 ? 0 : -1;
 }
 
-static int unhex(const char *text, unsigned char *output, size_t size)
+/**
+ * @brief Decodes a fixed number of raw bytes from lowercase hexadecimal.
+ * @param text NUL-terminated hex string.
+ * @param[out] output Buffer for decoded bytes.
+ * @param size Expected decoded byte count.
+ * @return 0 on success or -1 on invalid input.
+ */
+static int decode_hex(const char *text, unsigned char *output, size_t size)
 {
     if (strlen(text) != size * 2)
         return -1;
@@ -63,7 +88,13 @@ static int unhex(const char *text, unsigned char *output, size_t size)
     return 0;
 }
 
-static void hex(const unsigned char *bytes, size_t size, char *output)
+/**
+ * @brief Encodes raw bytes as lowercase hexadecimal.
+ * @param bytes Source bytes.
+ * @param size Number of source bytes.
+ * @param[out] output Destination for twice size bytes plus NUL.
+ */
+static void encode_hex(const unsigned char *bytes, size_t size, char *output)
 {
     static const char digits[] = "0123456789abcdef";
     for (size_t i = 0; i < size; ++i) {
@@ -73,7 +104,13 @@ static void hex(const unsigned char *bytes, size_t size, char *output)
     output[size * 2] = '\0';
 }
 
-static int load_record(auth_store *store, char *line)
+/**
+ * @brief Validates one database record and adds it to the store.
+ * @param store Store being loaded.
+ * @param[in,out] line Mutable record without its newline.
+ * @return 0 on success or -1 with errno set.
+ */
+static int load_account_record(AuthStore *store, char *line)
 {
     char *fields[4] = {line, NULL, NULL, NULL};
     for (size_t i = 1; i < 4; ++i) {
@@ -90,11 +127,11 @@ static int load_record(auth_store *store, char *line)
         errno = EINVAL;
         return -1;
     }
-    account *entry = malloc(sizeof(*entry) + strlen(fields[0]) + 1);
+    AccountRecord *entry = malloc(sizeof(*entry) + strlen(fields[0]) + 1);
     if (entry == NULL)
         return -1;
-    if (unhex(fields[2], entry->salt, SALT_SIZE) != 0 ||
-        unhex(fields[3], entry->hash, HASH_SIZE) != 0) {
+    if (decode_hex(fields[2], entry->salt, SALT_SIZE) != 0 ||
+        decode_hex(fields[3], entry->hash, HASH_SIZE) != 0) {
         OPENSSL_cleanse(entry, sizeof(*entry));
         free(entry);
         errno = EINVAL;
@@ -106,7 +143,12 @@ static int load_record(auth_store *store, char *line)
     return 0;
 }
 
-static int load_accounts(auth_store *store)
+/**
+ * @brief Reads every complete, valid database record during startup.
+ * @param store Store being loaded.
+ * @return 0 at normal EOF or -1 with errno set.
+ */
+static int load_account_records(AuthStore *store)
 {
     int copy = dup(store->fd);
     if (copy < 0)
@@ -128,7 +170,7 @@ static int load_accounts(auth_store *store)
             break;
         }
         line[length - 1] = '\0';
-        if (load_record(store, line) != 0) {
+        if (load_account_record(store, line) != 0) {
             error = errno;
             break;
         }
@@ -144,7 +186,7 @@ static int load_accounts(auth_store *store)
     return -1;
 }
 
-int auth_init(auth_store *store, const char *path)
+int auth_init(AuthStore *store, const char *path)
 {
     memset(store, 0, sizeof(*store));
     store->fd = -1;
@@ -165,7 +207,7 @@ int auth_init(auth_store *store, const char *path)
     }
     if (flock(store->fd, LOCK_EX | LOCK_NB) != 0 || fchmod(store->fd, 0600) != 0)
         goto fail;
-    if (load_accounts(store) != 0)
+    if (load_account_records(store) != 0)
         goto fail;
     store->healthy = true;
     return 0;
@@ -178,11 +220,11 @@ fail: {
     }
 }
 
-void auth_destroy(auth_store *store)
+void auth_destroy(AuthStore *store)
 {
-    account *entry = store->accounts;
+    AccountRecord *entry = store->accounts;
     while (entry != NULL) {
-        account *next = entry->next;
+        AccountRecord *next = entry->next;
         OPENSSL_cleanse(entry, sizeof(*entry));
         free(entry);
         entry = next;
@@ -192,15 +234,20 @@ void auth_destroy(auth_store *store)
     pthread_mutex_destroy(&store->mutex);
 }
 
-/* Under the mutex: commit memory only after a durable append. Roll back a
- * failed/partial append; if rollback fails, reject further store operations.
+/**
+ * @brief Appends and syncs a new account record.
+ * @param store Account store with its mutex held.
+ * @param entry Valid account record to save.
+ * @return 0 on success or -1 if persistence failed.
+ * @note Under the mutex: commit memory only after a durable append. Roll back
+ * a failed/partial append; if rollback fails, reject further store operations.
  */
-static int persist_account(auth_store *store, const account *entry)
+static int persist_account(AuthStore *store, const AccountRecord *entry)
 {
     char salt[SALT_SIZE * 2 + 1];
     char hash[HASH_SIZE * 2 + 1];
-    hex(entry->salt, SALT_SIZE, salt);
-    hex(entry->hash, HASH_SIZE, hash);
+    encode_hex(entry->salt, SALT_SIZE, salt);
+    encode_hex(entry->hash, HASH_SIZE, hash);
     off_t start = lseek(store->fd, 0, SEEK_END);
     if (start < 0)
         return -1;
@@ -212,7 +259,7 @@ static int persist_account(auth_store *store, const account *entry)
     return -1;
 }
 
-enum auth_result auth_register(auth_store *store, const char *username, const char *password)
+enum auth_result auth_register(AuthStore *store, const char *username, const char *password)
 {
     if (!protocol_valid_username(username) || !protocol_valid_password(password))
         return AUTH_INVALID;
@@ -224,7 +271,7 @@ enum auth_result auth_register(auth_store *store, const char *username, const ch
         return AUTH_ERROR;
     if (exists)
         return AUTH_USER_EXISTS;
-    account *entry = malloc(sizeof(*entry) + strlen(username) + 1);
+    AccountRecord *entry = malloc(sizeof(*entry) + strlen(username) + 1);
     if (entry == NULL)
         return AUTH_ERROR;
     strcpy(entry->username, username);
@@ -255,7 +302,7 @@ enum auth_result auth_register(auth_store *store, const char *username, const ch
     return result;
 }
 
-enum auth_result auth_login(auth_store *store, const char *username, const char *password)
+enum auth_result auth_login(AuthStore *store, const char *username, const char *password)
 {
     unsigned char salt[SALT_SIZE] = {0};
     unsigned char expected[HASH_SIZE] = {0};
@@ -263,7 +310,7 @@ enum auth_result auth_login(auth_store *store, const char *username, const char 
     if (!protocol_valid_username(username) || !protocol_valid_password(password))
         return AUTH_INVALID;
     pthread_mutex_lock(&store->mutex);
-    account *entry = find_account(store, username);
+    AccountRecord *entry = find_account(store, username);
     bool exists = entry != NULL;
     bool healthy = store->healthy;
     if (exists) {

@@ -1,3 +1,8 @@
+/**
+ * @file transfer.c
+ * @brief Receives file frames and publishes complete downloads atomically.
+ */
+
 #include "transfer.h"
 #include "net_io.h"
 #include "protocol.h"
@@ -18,7 +23,13 @@
 static const char download_temp_prefix[] = ".p2p-download-";
 #define DOWNLOAD_TEMP_NAME_CAP (sizeof(download_temp_prefix) + 2U * DOWNLOAD_TEMP_RANDOM_BYTES)
 
-static int download_temporary(int directory, char name[DOWNLOAD_TEMP_NAME_CAP])
+/**
+ * @brief Creates a unique temporary destination in the download directory.
+ * @param directory Open directory descriptor.
+ * @param[out] name Name of the temporary file on success.
+ * @return An owned file descriptor, or -1 with errno set.
+ */
+static int open_temporary_download(int directory, char name[DOWNLOAD_TEMP_NAME_CAP])
 {
     for (unsigned attempt = 0; attempt < DOWNLOAD_TEMP_ATTEMPTS; ++attempt) {
         unsigned char random[DOWNLOAD_TEMP_RANDOM_BYTES];
@@ -37,28 +48,43 @@ static int download_temporary(int directory, char name[DOWNLOAD_TEMP_NAME_CAP])
     return -1;
 }
 
-static enum download_result receive_failure(void)
+/**
+ * @brief Classifies the current socket error as a timeout or transfer failure.
+ */
+static enum download_result classify_receive_error(void)
 {
     return errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT ?
         DOWNLOAD_TIMEOUT : DOWNLOAD_TRANSFER_FAILED;
 }
 
-static enum download_result receive_line_failure(int status)
+/**
+ * @brief Maps a reader failure to the corresponding download outcome.
+ * @param status Result from the bounded line reader.
+ * @return The download outcome.
+ */
+static enum download_result classify_line_error(int status)
 {
     if (status == NET_LINE_ERROR)
-        return receive_failure();
+        return classify_receive_error();
     errno = EPROTO;
     return DOWNLOAD_TRANSFER_FAILED;
 }
 
-static enum download_result receive_payload(net_reader *reader, int output, size_t length)
+/**
+ * @brief Copies one declared payload from the buffered socket to disk.
+ * @param[in,out] reader Header and payload reader for the peer socket.
+ * @param output_fd Temporary output file.
+ * @param length Exact payload length from a validated frame.
+ * @return DOWNLOAD_OK or a download failure.
+ */
+static enum download_result receive_payload(NetReader *reader, int output_fd, size_t length)
 {
     unsigned char buffer[FILE_CHUNK_MAX];
     size_t received = 0;
     while (received < length) {
         ssize_t count = net_read(reader, buffer + received, length - received);
         if (count < 0)
-            return receive_failure();
+            return classify_receive_error();
         if (count == 0) {
             errno = ECONNRESET;
             return DOWNLOAD_TRANSFER_FAILED;
@@ -67,7 +93,7 @@ static enum download_result receive_payload(net_reader *reader, int output, size
     }
     size_t written = 0;
     while (written < length) {
-        ssize_t count = write(output, buffer + written, length - written);
+        ssize_t count = write(output_fd, buffer + written, length - written);
         if (count < 0 && errno == EINTR)
             continue;
         if (count <= 0) {
@@ -80,9 +106,17 @@ static enum download_result receive_payload(net_reader *reader, int output, size
     return DOWNLOAD_OK;
 }
 
-/* A missing state file has no inode to compare. Match its basename and
- * parent directory against the directory fd used for the final link. */
-static int check_reserved_path(int folder, const char *name, const char *path, bool catalog)
+/**
+ * @brief Rejects a destination reserved for client state.
+ * @param directory_fd Open download directory.
+ * @param name Requested destination basename.
+ * @param path Path to the state file.
+ * @param catalog Whether to reserve the catalog lock as well.
+ * @return 0 when there is no conflict, or -1 with errno set.
+ * @note A missing state file has no inode to compare. Match its basename and
+ * parent directory against the directory fd used for the final link.
+ */
+static int reject_reserved_destination(int directory_fd, const char *name, const char *path, bool catalog)
 {
     const char *slash = strrchr(path, '/');
     const char *base = slash == NULL ? path : slash + 1;
@@ -102,7 +136,7 @@ static int check_reserved_path(int folder, const char *name, const char *path, b
         parent[prefix] = '\0';
     }
     struct stat state, destination;
-    if (stat(parent, &state) != 0 || fstat(folder, &destination) != 0)
+    if (stat(parent, &state) != 0 || fstat(directory_fd, &destination) != 0)
         return -1;
     if (state.st_dev == destination.st_dev && state.st_ino == destination.st_ino) {
         errno = EEXIST;
@@ -119,35 +153,35 @@ enum download_result download_file(const FileSearchResult *result, const char *n
         errno = EINVAL;
         return DOWNLOAD_LOCAL_ERROR;
     }
-    int folder = open(paths->directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (folder < 0)
+    int directory_fd = open(paths->directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (directory_fd < 0)
         return DOWNLOAD_LOCAL_ERROR;
-    enum download_result result_code = DOWNLOAD_LOCAL_ERROR;
-    int peer = -1, output = -1;
+    enum download_result outcome = DOWNLOAD_LOCAL_ERROR;
+    int peer_fd = -1, output_fd = -1;
     char *header = NULL;
     size_t capacity = 0;
     char temporary[DOWNLOAD_TEMP_NAME_CAP] = "";
-    if (check_reserved_path(folder, name, paths->config, false) != 0 ||
-        check_reserved_path(folder, name, paths->index, true) != 0)
+    if (reject_reserved_destination(directory_fd, name, paths->config, false) != 0 ||
+        reject_reserved_destination(directory_fd, name, paths->index, true) != 0)
         goto finish;
     struct stat existing;
-    if (fstatat(folder, name, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+    if (fstatat(directory_fd, name, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
         errno = EEXIST;
         goto finish;
     }
     if (errno != ENOENT)
         goto finish;
-    output = download_temporary(folder, temporary);
-    if (output < 0) {
+    output_fd = open_temporary_download(directory_fd, temporary);
+    if (output_fd < 0) {
         temporary[0] = '\0'; /* An O_EXCL failure never authorizes removing a file. */
         goto finish;
     }
-    peer = file_connect(result->ip, result->port, signals);
-    if (peer < 0) {
+    peer_fd = file_connect_ipv4(result->ip, result->port, signals);
+    if (peer_fd < 0) {
         if (errno == ETIMEDOUT || errno == EAGAIN)
-            result_code = DOWNLOAD_TIMEOUT;
+            outcome = DOWNLOAD_TIMEOUT;
         else if (errno != EMFILE && errno != ENFILE && errno != ENOMEM && errno != ENOBUFS)
-            result_code = DOWNLOAD_CONNECT_FAILED;
+            outcome = DOWNLOAD_CONNECT_FAILED;
         goto finish;
     }
     char request[FILE_PEER_LINE_MAX + 2];
@@ -157,80 +191,80 @@ enum download_result download_file(const FileSearchResult *result, const char *n
         errno = EOVERFLOW;
         goto finish;
     }
-    if (send_all(peer, request, (size_t)length) < 0) {
-        result_code = receive_failure();
+    if (net_send_all(peer_fd, request, (size_t)length) < 0) {
+        outcome = classify_receive_error();
         goto finish;
     }
-    net_reader reader;
-    net_reader_init(&reader, peer);
+    NetReader reader;
+    net_reader_init(&reader, peer_fd);
     char *tokens[2];
     size_t header_length;
-    int status = recv_line_bounded(&reader, &header, &capacity, &header_length, FILE_PEER_LINE_MAX);
+    int status = net_read_line_bounded(&reader, &header, &capacity, &header_length, FILE_PEER_LINE_MAX);
     if (status != NET_LINE_OK) {
-        result_code = receive_line_failure(status);
+        outcome = classify_line_error(status);
         goto finish;
     }
-    int code = protocol_status(header, header_length);
+    int code = protocol_parse_status(header, header_length);
     if (code != STATUS_OK) {
-        result_code = DOWNLOAD_TRANSFER_FAILED;
+        outcome = DOWNLOAD_TRANSFER_FAILED;
         switch (code) {
         case STATUS_BAD_REQUEST: errno = EINVAL; break;
-        case STATUS_NOT_FOUND: result_code = DOWNLOAD_NOT_FOUND; errno = ENOENT; break;
-        case STATUS_CONFLICT: result_code = DOWNLOAD_STALE; errno = ESTALE; break;
+        case STATUS_NOT_FOUND: outcome = DOWNLOAD_NOT_FOUND; errno = ENOENT; break;
+        case STATUS_CONFLICT: outcome = DOWNLOAD_STALE; errno = ESTALE; break;
         case STATUS_UNAVAILABLE: errno = EAGAIN; break;
         default: errno = EPROTO; break;
         }
         goto finish;
     }
     for (;;) {
-        status = recv_line_bounded(&reader, &header, &capacity, &header_length, FILE_PEER_LINE_MAX);
+        status = net_read_line_bounded(&reader, &header, &capacity, &header_length, FILE_PEER_LINE_MAX);
         if (status != NET_LINE_OK) {
-            result_code = receive_line_failure(status);
+            outcome = classify_line_error(status);
             goto finish;
         }
-        uint64_t amount;
-        if (protocol_tokens(header, header_length, tokens, 2) != 2 ||
-            !protocol_parse_uint64(tokens[1], FILE_CHUNK_MAX, &amount)) {
-            result_code = DOWNLOAD_TRANSFER_FAILED;
+        uint64_t payload_length;
+        if (protocol_split_tokens(header, header_length, tokens, 2) != 2 ||
+            !protocol_parse_uint64(tokens[1], FILE_CHUNK_MAX, &payload_length)) {
+            outcome = DOWNLOAD_TRANSFER_FAILED;
             errno = EPROTO;
             goto finish;
         }
         bool final = strcmp(tokens[0], FILE_END_TAG) == 0;
-        if (!final && (strcmp(tokens[0], FILE_DATA_TAG) != 0 || amount == 0)) {
-            result_code = DOWNLOAD_TRANSFER_FAILED;
+        if (!final && (strcmp(tokens[0], FILE_DATA_TAG) != 0 || payload_length == 0)) {
+            outcome = DOWNLOAD_TRANSFER_FAILED;
             errno = EPROTO;
             goto finish;
         }
-        result_code = receive_payload(&reader, output, (size_t)amount);
-        if (result_code != DOWNLOAD_OK)
+        outcome = receive_payload(&reader, output_fd, (size_t)payload_length);
+        if (outcome != DOWNLOAD_OK)
             goto finish;
         if (final)
             break;
     }
-    result_code = DOWNLOAD_LOCAL_ERROR;
+    outcome = DOWNLOAD_LOCAL_ERROR;
     if (client_signals_number(signals) != 0)
         goto finish;
-    if (fsync(output) != 0)
+    if (fsync(output_fd) != 0)
         goto finish;
-    int closed = close(output);
-    output = -1;
-    if (closed != 0 || linkat(folder, temporary, folder, name, 0) != 0)
+    int closed = close(output_fd);
+    output_fd = -1;
+    if (closed != 0 || linkat(directory_fd, temporary, directory_fd, name, 0) != 0)
         goto finish;
-    result_code = DOWNLOAD_OK;
+    outcome = DOWNLOAD_OK;
 finish:;
     int error = errno;
     free(header);
-    if (result_code != DOWNLOAD_OK && client_signals_number(signals) != 0) {
-        result_code = DOWNLOAD_CANCELLED;
+    if (outcome != DOWNLOAD_OK && client_signals_number(signals) != 0) {
+        outcome = DOWNLOAD_CANCELLED;
         error = ECANCELED;
     }
-    if (output >= 0)
-        close(output);
-    if (peer >= 0)
-        client_signals_close_socket(signals, peer);
-    if (*temporary && unlinkat(folder, temporary, 0) != 0 && errno != ENOENT)
+    if (output_fd >= 0)
+        close(output_fd);
+    if (peer_fd >= 0)
+        client_signals_close_socket(signals, peer_fd);
+    if (*temporary && unlinkat(directory_fd, temporary, 0) != 0 && errno != ENOENT)
         perror("Removing temporary download");
-    close(folder);
+    close(directory_fd);
     errno = error;
-    return result_code;
+    return outcome;
 }

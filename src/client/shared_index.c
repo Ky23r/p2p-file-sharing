@@ -1,3 +1,8 @@
+/**
+ * @file shared_index.c
+ * @brief Persists local shares and coordinates their live publication state.
+ */
+
 #define _XOPEN_SOURCE 700
 #include "shared_index.h"
 
@@ -31,7 +36,13 @@ struct SharedIndex {
     SharedFile *entries;
 };
 
-static int reserve_entry(SharedIndex *index)
+/**
+ * @brief Grows catalog storage to accommodate one more entry.
+ * @param index Catalog with its writer and state mutexes held, or being
+ * loaded.
+ * @return 0 on success or -1 with errno set.
+ */
+static int reserve_catalog_entry(SharedIndex *index)
 {
     if (index->count < index->capacity)
         return 0;
@@ -48,7 +59,11 @@ static int reserve_entry(SharedIndex *index)
     return 0;
 }
 
-static size_t find_entry(SharedIndex *index, const char *name)
+/**
+ * @brief Looks up a decoded basename in the current catalog.
+ * @return Its zero-based position, or the catalog count if absent.
+ */
+static size_t find_catalog_entry(SharedIndex *index, const char *name)
 {
     size_t i = 0;
     while (i < index->count && strcmp(index->entries[i].name, name) != 0)
@@ -56,6 +71,12 @@ static size_t find_entry(SharedIndex *index, const char *name)
     return i;
 }
 
+/**
+ * @brief Opens a regular source file without following the final symlink.
+ * @param path Resolved source path.
+ * @param[out] size Optional destination for the source size.
+ * @return An owned file descriptor, or -1 with errno set.
+ */
 static int shared_file_open(const char *path, off_t *size)
 {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -96,7 +117,10 @@ int shared_file_probe(const char *path)
     return 0;
 }
 
-static bool catalog_matches(const struct stat *saved, const struct stat *current)
+/**
+ * @brief Checks that the on-disk catalog still has the expected metadata.
+ */
+static bool catalog_metadata_matches(const struct stat *saved, const struct stat *current)
 {
     return saved->st_dev == current->st_dev && saved->st_ino == current->st_ino &&
            current->st_nlink == 1 && saved->st_size == current->st_size &&
@@ -104,8 +128,16 @@ static bool catalog_matches(const struct stat *saved, const struct stat *current
            saved->st_mtim.tv_nsec == current->st_mtim.tv_nsec;
 }
 
-/* A same-length edit can leave mtime unchanged. Compare each old record,
- * including the one being removed, against the still-open catalog. */
+/**
+ * @brief Checks the bytes of an existing catalog record before replacing it.
+ * @param fd Open source catalog descriptor.
+ * @param offset Record's starting byte offset.
+ * @param expected Serialized bytes of the existing record.
+ * @param length Record length in bytes.
+ * @return 0 on match, ESTALE on mismatch, or a read error number.
+ * @note A same-length edit can leave mtime unchanged. Compare each old record,
+ * including the one being removed, against the still-open catalog.
+ */
 static int check_catalog_record(int fd, off_t offset, const char *expected, size_t length)
 {
     char actual[CATALOG_LINE_CAP];
@@ -123,10 +155,18 @@ static int check_catalog_record(int fd, off_t offset, const char *expected, size
     return memcmp(expected, actual, length) == 0 ? 0 : ESTALE;
 }
 
-/* Only writers can resize the array or change names/paths. Holding writer
- * alone keeps these stable while readers and revocations run during fsync.
- * On addition the extra slot has been initialized but is not visible yet. */
-static int save_index(SharedIndex *index, size_t count, size_t skip)
+/**
+ * @brief Writes and atomically replaces the catalog under the writer lock.
+ * @param index Open catalog.
+ * @param count Number of entries to consider, including any staged addition.
+ * @param skip Position to omit, or a position outside count.
+ * @return 0 on success or -1 with errno set.
+ * @note Only writers can resize the array or change names/paths. Holding
+ * writer alone keeps these stable while readers and revocations run during
+ * fsync. On addition the extra slot has been initialized but is not visible
+ * yet.
+ */
+static int save_catalog(SharedIndex *index, size_t count, size_t skip)
 {
     size_t capacity = strlen(index->path) + sizeof(".tmp.XXXXXX");
     char *temporary = malloc(capacity);
@@ -144,8 +184,8 @@ static int save_index(SharedIndex *index, size_t count, size_t skip)
         off_t offset = 0;
         for (size_t i = 0; i < count && error == 0; ++i) {
             char name[FILE_NAME_HEX_CAP], path[FILE_PATH_CAP * 2], line[CATALOG_LINE_CAP];
-            file_hex_encode(index->entries[i].name, name, sizeof(name));
-            file_hex_encode(index->entries[i].path, path, sizeof(path));
+            file_catalog_hex_encode(index->entries[i].name, name, sizeof(name));
+            file_catalog_hex_encode(index->entries[i].path, path, sizeof(path));
             int length = snprintf(line, sizeof(line), "%s\t%s\n", name, path);
             if (length < 0 || (size_t)length >= sizeof(line)) {
                 error = EOVERFLOW;
@@ -172,7 +212,7 @@ static int save_index(SharedIndex *index, size_t count, size_t skip)
         if (error == 0) {
             if (lstat(index->path, &current) != 0)
                 error = errno;
-            else if (!catalog_matches(&index->catalog, &current))
+            else if (!catalog_metadata_matches(&index->catalog, &current))
                 error = ESTALE;
             else if (rename(temporary, index->path) != 0)
                 error = errno;
@@ -195,6 +235,10 @@ static int save_index(SharedIndex *index, size_t count, size_t skip)
     return 0;
 }
 
+/**
+ * @brief Checks that a persisted path is absolute and contains no control
+ * bytes.
+ */
 static bool valid_path(const char *path)
 {
     if (*path != '/')
@@ -205,7 +249,12 @@ static bool valid_path(const char *path)
     return true;
 }
 
-static int read_index(SharedIndex *index)
+/**
+ * @brief Opens and loads the catalog records before publishing the index.
+ * @param index Catalog being initialized under its file lock.
+ * @return 0 on success or -1 with errno set.
+ */
+static int load_catalog(SharedIndex *index)
 {
     /* Reserve even an empty catalog before downloads can claim its pathname. */
     int fd = open(index->path, O_RDONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
@@ -240,7 +289,7 @@ static int read_index(SharedIndex *index)
             error = EINVAL;
             break;
         }
-        if (reserve_entry(index) != 0) {
+        if (reserve_catalog_entry(index) != 0) {
             error = errno;
             break;
         }
@@ -248,9 +297,9 @@ static int read_index(SharedIndex *index)
         *separator++ = '\0';
         SharedFile *entry = &index->entries[index->count];
         memset(entry, 0, sizeof(*entry));
-        if (!file_name_decode(line, entry->name) ||
-            !file_hex_decode(separator, entry->path, sizeof(entry->path)) || !valid_path(entry->path) ||
-            strcmp(strrchr(entry->path, '/') + 1, entry->name) != 0 || find_entry(index, entry->name) != index->count) {
+        if (!file_catalog_decode_name(line, entry->name) ||
+            !file_catalog_hex_decode(separator, entry->path, sizeof(entry->path)) || !valid_path(entry->path) ||
+            strcmp(strrchr(entry->path, '/') + 1, entry->name) != 0 || find_catalog_entry(index, entry->name) != index->count) {
             error = EINVAL;
             break;
         }
@@ -318,7 +367,7 @@ SharedIndex *shared_index_load(const char *path)
         errno = EINVAL;
         goto fail;
     }
-    if (flock(index->lock_fd, LOCK_EX | LOCK_NB) != 0 || read_index(index) != 0)
+    if (flock(index->lock_fd, LOCK_EX | LOCK_NB) != 0 || load_catalog(index) != 0)
         goto fail;
     return index;
 fail:
@@ -370,14 +419,14 @@ int shared_index_add(SharedIndex *index, const char *path, SharedFile *entry)
     close(fd);
     pthread_mutex_lock(&index->writer);
     pthread_mutex_lock(&index->mutex);
-    size_t position = find_entry(index, basename);
+    size_t position = find_catalog_entry(index, basename);
     int result = 0;
     if (position != index->count) {
         if (strcmp(index->entries[position].path, canonical) != 0) {
             errno = EEXIST;
             result = -1;
         }
-    } else if (reserve_entry(index) != 0) {
+    } else if (reserve_catalog_entry(index) != 0) {
         result = -1;
     } else {
         SharedFile *added = &index->entries[position];
@@ -385,7 +434,7 @@ int shared_index_add(SharedIndex *index, const char *path, SharedFile *entry)
         strcpy(added->name, basename);
         strcpy(added->path, canonical);
         pthread_mutex_unlock(&index->mutex);
-        result = save_index(index, position + 1, SIZE_MAX);
+        result = save_catalog(index, position + 1, SIZE_MAX);
         pthread_mutex_lock(&index->mutex);
         if (result == 0)
             index->count++;
@@ -423,7 +472,7 @@ bool shared_index_suspend_missing(SharedIndex *index, const char *path, SharedFi
     /* Only the CLI adds or republishes a path. A GET may already have
      * suspended it and queued its own report while we checked the disk. */
     pthread_mutex_lock(&index->mutex);
-    size_t pos = find_entry(index, name);
+    size_t pos = find_catalog_entry(index, name);
     bool suspend = pos < index->count && index->entries[pos].announced &&
                    strcmp(index->entries[pos].path, canonical) == 0;
     if (suspend) {
@@ -438,11 +487,11 @@ int shared_index_remove(SharedIndex *index, const char *name)
 {
     pthread_mutex_lock(&index->writer);
     pthread_mutex_lock(&index->mutex);
-    size_t position = find_entry(index, name);
+    size_t position = find_catalog_entry(index, name);
     int result = 0;
     if (position < index->count) {
         pthread_mutex_unlock(&index->mutex);
-        result = save_index(index, index->count, position);
+        result = save_catalog(index, index->count, position);
         pthread_mutex_lock(&index->mutex);
         if (result == 0) {
             memmove(index->entries + position, index->entries + position + 1,
@@ -490,7 +539,7 @@ void shared_index_begin_share(SharedIndex *index, const char *name)
 void shared_index_finish_share(SharedIndex *index, const char *name, bool accepted)
 {
     pthread_mutex_lock(&index->mutex);
-    size_t position = find_entry(index, name);
+    size_t position = find_catalog_entry(index, name);
     if (accepted && index->online && position < index->count) {
         SharedFile *file = &index->entries[position];
         file->generation = ++index->generation;
@@ -505,7 +554,7 @@ void shared_index_finish_share(SharedIndex *index, const char *name, bool accept
 void shared_index_invalidate(SharedIndex *index, const char *name, uint64_t generation)
 {
     pthread_mutex_lock(&index->mutex);
-    size_t position = find_entry(index, name);
+    size_t position = find_catalog_entry(index, name);
     if (position < index->count) {
         SharedFile *file = &index->entries[position];
         if (file->announced && file->generation == generation) {
@@ -547,7 +596,7 @@ int shared_index_open(SharedIndex *index, const char *name, uint64_t *generation
      * Wait only for this filename and release the index lock while waiting. */
     while (index->online && index->publishing[0] != '\0' && strcmp(index->publishing, name) == 0)
         pthread_cond_wait(&index->share_done, &index->mutex);
-    size_t position = find_entry(index, name);
+    size_t position = find_catalog_entry(index, name);
     int fd = -1;
     errno = ENODATA;
     if (index->online && position < index->count && index->entries[position].announced) {

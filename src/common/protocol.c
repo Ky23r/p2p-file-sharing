@@ -1,8 +1,16 @@
+/**
+ * @file protocol.c
+ * @brief Validates request fields and encodes canonical filename tokens.
+ */
+
 #include "protocol.h"
 
 #include <limits.h>
 #include <string.h>
 
+/**
+ * @brief Checks every byte of a protocol text line for printable ASCII.
+ */
 static bool printable_ascii(const char *text, size_t length)
 {
     for (size_t i = 0; i < length; ++i) {
@@ -13,7 +21,7 @@ static bool printable_ascii(const char *text, size_t length)
     return true;
 }
 
-const char *protocol_command(const char *line, size_t length)
+const char *protocol_parse_command(const char *line, size_t length)
 {
     static const char *const commands[] = {
         CMD_REGISTER, CMD_LOGIN, CMD_HELLO, CMD_LOGOUT, CMD_SHARE,
@@ -41,7 +49,7 @@ const char *protocol_command(const char *line, size_t length)
     return NULL;
 }
 
-size_t protocol_tokens(char *line, size_t length, char **tokens, size_t capacity)
+size_t protocol_split_tokens(char *line, size_t length, char **tokens, size_t capacity)
 {
     if (length == 0 || capacity == 0 || line[0] == ' ' || line[length - 1] == ' ')
         return 0;
@@ -62,7 +70,7 @@ size_t protocol_tokens(char *line, size_t length, char **tokens, size_t capacity
     return count;
 }
 
-int protocol_status(const char *line, size_t length)
+int protocol_parse_status(const char *line, size_t length)
 {
     if (length != 3 || line[0] < '1' || line[0] > '5' ||
         line[1] < '0' || line[1] > '9' || line[2] < '0' || line[2] > '9')
@@ -104,18 +112,26 @@ bool protocol_parse_uint64(const char *text, uint64_t maximum, uint64_t *value)
     return true;
 }
 
-static bool unreserved(unsigned char c)
+/**
+ * @brief Checks whether a filename byte must be transmitted literally.
+ */
+static bool filename_unreserved(unsigned char c)
 {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
            (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~';
 }
 
-static bool filename_byte(unsigned char c)
+/** @brief Checks whether a decoded byte may appear in a basename. */
+static bool filename_byte_allowed(unsigned char c)
 {
     return c >= 0x20 && c != 0x7f && c != '/' && c != '\\';
 }
 
-static int hex_value(unsigned char c)
+/**
+ * @brief Decodes a digit accepted in a canonical percent escape.
+ * @return Value from 0 to 15, or -1 for an invalid digit.
+ */
+static int decode_upper_hex(unsigned char c)
 {
     if (c >= '0' && c <= '9')
         return c - '0';
@@ -130,7 +146,7 @@ bool protocol_valid_filename(const char *name)
         strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
         return false;
     for (const unsigned char *byte = (const unsigned char *)name; *byte != '\0'; ++byte)
-        if (!filename_byte(*byte))
+        if (!filename_byte_allowed(*byte))
             return false;
     return true;
 }
@@ -143,7 +159,7 @@ bool protocol_encode_filename(const char *name, char *token, size_t capacity)
     size_t used = 0;
     for (const unsigned char *byte = (const unsigned char *)name; *byte != '\0'; ++byte) {
         unsigned char c = *byte;
-        size_t width = unreserved(c) ? 1U : 3U;
+        size_t width = filename_unreserved(c) ? 1U : 3U;
         if (width >= capacity - used)
             return false;
         if (width == 1) {
@@ -168,18 +184,18 @@ bool protocol_decode_filename(const char *token, char *name, size_t capacity)
         if (c == '%') {
             if (token[i + 1] == '\0' || token[i + 2] == '\0')
                 return false;
-            int high = hex_value((unsigned char)token[i + 1]);
-            int low = hex_value((unsigned char)token[i + 2]);
+            int high = decode_upper_hex((unsigned char)token[i + 1]);
+            int low = decode_upper_hex((unsigned char)token[i + 2]);
             if (high < 0 || low < 0)
                 return false;
             c = (unsigned char)(high * 16 + low);
-            if (unreserved(c))
+            if (filename_unreserved(c))
                 return false;
             i += 2;
-        } else if (!unreserved(c)) {
+        } else if (!filename_unreserved(c)) {
             return false;
         }
-        if (!filename_byte(c) || used >= PROTOCOL_FILENAME_MAX || used >= capacity - 1)
+        if (!filename_byte_allowed(c) || used >= PROTOCOL_FILENAME_MAX || used >= capacity - 1)
             return false;
         name[used++] = (char)c;
     }

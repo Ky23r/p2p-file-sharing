@@ -1,3 +1,8 @@
+/**
+ * @file transfer.h
+ * @brief Declares download outcomes and destination handling.
+ */
+
 #ifndef P2P_TRANSFER_H
 #define P2P_TRANSFER_H
 
@@ -15,12 +20,17 @@ enum download_result {
     DOWNLOAD_STALE
 };
 
-/* Borrow a validated result and the client's paths. The config, catalog and
- * catalog lock remain reserved even if missing. With signals, call only from
- * the main thread and keep the controller alive. NULL disables cancellation.
- * Failure preserves errno after cleanup.
- * Never overwrite a destination; remove only this call's temporary file. An
- * already published complete file is retained if a signal arrives afterward.
+/**
+ * @brief Downloads a file from the selected peer into a local directory.
+ * @param result Validated endpoint from SEARCH.
+ * @param name Decoded basename requested from that endpoint.
+ * @param paths Download directory and paths reserved for client state.
+ * @param signals Optional cancellation controller.
+ * @return The download outcome.
+ * @note Configuration and catalog paths stay reserved even when absent. A
+ * successful publication never replaces an existing destination. Cleanup only
+ * removes this call's temporary file and preserves errno on failure. Use an
+ * optional cancellation controller only from the main thread.
  */
 enum download_result download_file(const FileSearchResult *result, const char *name,
                                    const DownloadPaths *paths, ClientSignals *signals);

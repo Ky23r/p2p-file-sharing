@@ -1,3 +1,8 @@
+/**
+ * @file test_protocol.c
+ * @brief Checks command syntax, field limits, and canonical filename tokens.
+ */
+
 #include "protocol.h"
 
 #include <assert.h>
@@ -8,20 +13,20 @@ static void test_commands_and_replies(void)
 {
     const char command[] = "sEaRcH MixedCase.txt";
     const char invalid[] = "SEARCH name\0bad";
-    assert(strcmp(protocol_command(command, sizeof(command) - 1), CMD_SEARCH) == 0);
-    assert(protocol_command(invalid, sizeof(invalid) - 1) == NULL);
-    assert(strcmp(protocol_command("Report", 6), CMD_REPORT) == 0);
-    assert(protocol_command("ready", 5) == NULL);
-    assert(protocol_command("SEARCHING", sizeof("SEARCHING") - 1) == NULL);
+    assert(strcmp(protocol_parse_command(command, sizeof(command) - 1), CMD_SEARCH) == 0);
+    assert(protocol_parse_command(invalid, sizeof(invalid) - 1) == NULL);
+    assert(strcmp(protocol_parse_command("Report", 6), CMD_REPORT) == 0);
+    assert(protocol_parse_command("ready", 5) == NULL);
+    assert(protocol_parse_command("SEARCHING", sizeof("SEARCHING") - 1) == NULL);
 
-    assert(protocol_status("200", 3) == STATUS_OK);
-    assert(protocol_status("400", 3) == STATUS_BAD_REQUEST);
-    assert(protocol_status("503", 3) == STATUS_UNAVAILABLE);
+    assert(protocol_parse_status("200", 3) == STATUS_OK);
+    assert(protocol_parse_status("400", 3) == STATUS_BAD_REQUEST);
+    assert(protocol_parse_status("503", 3) == STATUS_UNAVAILABLE);
     const char *malformed[] = {"", "20", "200 ", "200 2", "530-Invalid",
                                "53x", "530\tInvalid", "600", "099"};
     for (size_t i = 0; i < sizeof(malformed) / sizeof(malformed[0]); ++i)
-        assert(protocol_status(malformed[i], strlen(malformed[i])) == 0);
-    assert(protocol_status("20\0", 3) == 0);
+        assert(protocol_parse_status(malformed[i], strlen(malformed[i])) == 0);
+    assert(protocol_parse_status("20\0", 3) == 0);
 }
 
 static void test_numbers(void)

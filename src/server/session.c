@@ -1,3 +1,8 @@
+/**
+ * @file session.c
+ * @brief Manages control sessions and their in-memory file advertisements.
+ */
+
 #include "session.h"
 
 #include <errno.h>
@@ -6,44 +11,53 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-struct shared_file {
+struct AdvertisedFile {
     char filename[PROTOCOL_FILENAME_TOKEN_MAX + 1];
-    shared_file *next;
+    AdvertisedFile *next;
 };
 
-/* All file-index helpers run with manager->mutex held. Keeping advertisements
- * on their owning session makes identity changes and cleanup atomic with search.
+/**
+ * @brief Unlinks and frees an advertisement through its list link.
+ * @note All file-index helpers run with manager->mutex held. Keeping
+ * advertisements on their owning session makes identity changes and cleanup
+ * atomic with search.
  */
-static void remove_file(shared_file **link)
+static void remove_advertisement(AdvertisedFile **link)
 {
-    shared_file *file = *link;
+    AdvertisedFile *file = *link;
     *link = file->next;
     free(file);
 }
 
-static void clear_files(session *client)
+/** @brief Removes every advertisement from a session. */
+static void clear_advertisements(ServerSession *client)
 {
     while (client->files != NULL)
-        remove_file(&client->files);
+        remove_advertisement(&client->files);
 }
 
-static shared_file **find_file_link(session *client, const char *filename)
+/**
+ * @brief Finds the owning link for an exact filename.
+ * @return The link referring to the entry, or the final NULL link.
+ */
+static AdvertisedFile **find_advertisement_link(ServerSession *client, const char *filename)
 {
-    shared_file **link = &client->files;
+    AdvertisedFile **link = &client->files;
     while (*link != NULL && strcmp((*link)->filename, filename) != 0)
         link = &(*link)->next;
     return link;
 }
 
-static bool id_in_use(session_manager *manager, uint32_t id)
+/** @brief Checks whether a logged-in session has reserved the ID. */
+static bool client_id_in_use(SessionManager *manager, uint32_t id)
 {
-    for (session *peer = manager->head; peer != NULL; peer = peer->next)
+    for (ServerSession *peer = manager->head; peer != NULL; peer = peer->next)
         if (peer->authenticated && peer->client_id == id)
             return true;
     return false;
 }
 
-int session_manager_init(session_manager *manager)
+int session_manager_init(SessionManager *manager)
 {
     memset(manager, 0, sizeof(*manager));
     int error = pthread_mutex_init(&manager->mutex, NULL);
@@ -60,15 +74,15 @@ int session_manager_init(session_manager *manager)
     return 0;
 }
 
-void session_manager_destroy(session_manager *manager)
+void session_manager_destroy(SessionManager *manager)
 {
     pthread_cond_destroy(&manager->empty);
     pthread_mutex_destroy(&manager->mutex);
 }
 
-session *session_add(session_manager *manager, int fd, const char *ip)
+ServerSession *session_add(SessionManager *manager, int fd, const char *ip)
 {
-    session *client = calloc(1, sizeof(*client));
+    ServerSession *client = calloc(1, sizeof(*client));
     if (client == NULL)
         return NULL;
     client->fd = fd;
@@ -87,16 +101,16 @@ session *session_add(session_manager *manager, int fd, const char *ip)
     return client;
 }
 
-void session_remove(session_manager *manager, session *client)
+void session_remove(SessionManager *manager, ServerSession *client)
 {
     pthread_mutex_lock(&manager->mutex);
-    session **link = &manager->head;
+    ServerSession **link = &manager->head;
     while (*link != client)
         link = &(*link)->next;
     *link = client->next;
     /* Close while locked so shutdown cannot act on a recycled descriptor. */
     close(client->fd);
-    clear_files(client);
+    clear_advertisements(client);
     memset(client, 0, sizeof(*client));
     free(client);
     manager->count--;
@@ -105,11 +119,11 @@ void session_remove(session_manager *manager, session *client)
     pthread_mutex_unlock(&manager->mutex);
 }
 
-void session_shutdown(session_manager *manager)
+void session_shutdown(SessionManager *manager)
 {
     pthread_mutex_lock(&manager->mutex);
     manager->stopping = true;
-    for (session *client = manager->head; client != NULL; client = client->next)
+    for (ServerSession *client = manager->head; client != NULL; client = client->next)
         if (!client->finished)
             shutdown(client->fd, SHUT_RDWR);
     while (manager->count != 0)
@@ -118,12 +132,12 @@ void session_shutdown(session_manager *manager)
     session_reap(manager);
 }
 
-void session_finish(session_manager *manager, session *client)
+void session_finish(SessionManager *manager, ServerSession *client)
 {
     pthread_mutex_lock(&manager->mutex);
     close(client->fd);
     client->fd = -1;
-    clear_files(client);
+    clear_advertisements(client);
     client->authenticated = false;
     client->finished = true;
     manager->count--;
@@ -132,14 +146,14 @@ void session_finish(session_manager *manager, session *client)
     pthread_mutex_unlock(&manager->mutex);
 }
 
-void session_reap(session_manager *manager)
+void session_reap(SessionManager *manager)
 {
     for (;;) {
         pthread_mutex_lock(&manager->mutex);
-        session **link = &manager->head;
+        ServerSession **link = &manager->head;
         while (*link != NULL && !(*link)->finished)
             link = &(*link)->next;
-        session *client = *link;
+        ServerSession *client = *link;
         if (client != NULL)
             *link = client->next;
         pthread_mutex_unlock(&manager->mutex);
@@ -152,7 +166,7 @@ void session_reap(session_manager *manager)
     }
 }
 
-bool session_authenticated(session_manager *manager, const session *client)
+bool session_authenticated(SessionManager *manager, const ServerSession *client)
 {
     pthread_mutex_lock(&manager->mutex);
     bool authenticated = client->authenticated;
@@ -160,7 +174,7 @@ bool session_authenticated(session_manager *manager, const session *client)
     return authenticated;
 }
 
-enum session_result session_login(session_manager *manager, session *client)
+enum session_result session_login(SessionManager *manager, ServerSession *client)
 {
     pthread_mutex_lock(&manager->mutex);
     enum session_result result = SESSION_OK;
@@ -168,7 +182,7 @@ enum session_result session_login(session_manager *manager, session *client)
      * while retaining the endpoint for a later login on this connection. */
     if (client->port == 0)
         result = SESSION_BAD_REQUEST;
-    else if (id_in_use(manager, client->client_id))
+    else if (client_id_in_use(manager, client->client_id))
         result = SESSION_ID_IN_USE;
     else
         client->authenticated = true;
@@ -176,19 +190,19 @@ enum session_result session_login(session_manager *manager, session *client)
     return result;
 }
 
-bool session_logout(session_manager *manager, session *client)
+bool session_logout(SessionManager *manager, ServerSession *client)
 {
     pthread_mutex_lock(&manager->mutex);
     bool was_authenticated = client->authenticated;
     if (was_authenticated) {
-        clear_files(client);
+        clear_advertisements(client);
         client->authenticated = false;
     }
     pthread_mutex_unlock(&manager->mutex);
     return was_authenticated;
 }
 
-enum session_result session_hello(session_manager *manager, session *client,
+enum session_result session_hello(SessionManager *manager, ServerSession *client,
                                   uint32_t id, uint16_t port)
 {
     enum session_result result = SESSION_OK;
@@ -203,7 +217,7 @@ enum session_result session_hello(session_manager *manager, session *client,
     return result;
 }
 
-enum session_result session_share(session_manager *manager, session *client,
+enum session_result session_share(SessionManager *manager, ServerSession *client,
                                   uint32_t id, const char *filename)
 {
     pthread_mutex_lock(&manager->mutex);
@@ -213,7 +227,7 @@ enum session_result session_share(session_manager *manager, session *client,
     } else if (id != client->client_id) {
         result = SESSION_BAD_REQUEST;
     } else {
-        shared_file **link = find_file_link(client, filename);
+        AdvertisedFile **link = find_advertisement_link(client, filename);
         if (*link == NULL) {
             *link = malloc(sizeof(**link));
             if (*link == NULL) {
@@ -228,28 +242,29 @@ enum session_result session_share(session_manager *manager, session *client,
     return result;
 }
 
-enum session_result session_unshare(session_manager *manager, session *client,
+enum session_result session_unshare(SessionManager *manager, ServerSession *client,
                                     const char *filename)
 {
     pthread_mutex_lock(&manager->mutex);
     enum session_result result = client->authenticated ? SESSION_OK : SESSION_UNAUTHORIZED;
     if (result == SESSION_OK) {
-        shared_file **link = find_file_link(client, filename);
+        AdvertisedFile **link = find_advertisement_link(client, filename);
         if (*link != NULL)
-            remove_file(link);
+            remove_advertisement(link);
     }
     pthread_mutex_unlock(&manager->mutex);
     return result;
 }
 
-static int compare_matches(const void *left, const void *right)
+/** @brief Orders discovery results by numeric client ID for qsort(). */
+static int compare_match_ids(const void *left, const void *right)
 {
-    const file_match *a = left, *b = right;
+    const FileMatch *a = left, *b = right;
     return (a->client_id > b->client_id) - (a->client_id < b->client_id);
 }
 
-enum session_result session_search(session_manager *manager, session *client,
-                                   const char *filename, file_match **matches, size_t *count)
+enum session_result session_search(SessionManager *manager, ServerSession *client,
+                                   const char *filename, FileMatch **matches, size_t *count)
 {
     *matches = NULL;
     *count = 0;
@@ -257,18 +272,18 @@ enum session_result session_search(session_manager *manager, session *client,
     enum session_result result = client->authenticated ? SESSION_OK : SESSION_UNAUTHORIZED;
     if (result == SESSION_OK) {
         size_t found = 0;
-        for (session *peer = manager->head; peer != NULL; peer = peer->next)
-            if (peer != client && peer->authenticated && *find_file_link(peer, filename) != NULL)
+        for (ServerSession *peer = manager->head; peer != NULL; peer = peer->next)
+            if (peer != client && peer->authenticated && *find_advertisement_link(peer, filename) != NULL)
                 found++;
-        file_match *snapshot = found == 0 ? NULL : calloc(found, sizeof(*snapshot));
+        FileMatch *snapshot = found == 0 ? NULL : calloc(found, sizeof(*snapshot));
         if (found != 0 && snapshot == NULL) {
             result = SESSION_ERROR;
         } else {
             size_t i = 0;
-            for (session *peer = manager->head; peer != NULL; peer = peer->next) {
+            for (ServerSession *peer = manager->head; peer != NULL; peer = peer->next) {
                 if (peer == client || !peer->authenticated)
                     continue;
-                shared_file *file = *find_file_link(peer, filename);
+                AdvertisedFile *file = *find_advertisement_link(peer, filename);
                 if (file == NULL)
                     continue;
                 snapshot[i].client_id = peer->client_id;
@@ -282,6 +297,6 @@ enum session_result session_search(session_manager *manager, session *client,
     }
     pthread_mutex_unlock(&manager->mutex);
     if (*count > 1)
-        qsort(*matches, *count, sizeof(**matches), compare_matches);
+        qsort(*matches, *count, sizeof(**matches), compare_match_ids);
     return result;
 }

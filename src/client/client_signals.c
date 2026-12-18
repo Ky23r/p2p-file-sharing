@@ -1,3 +1,8 @@
+/**
+ * @file client_signals.c
+ * @brief Coordinates cancellation across terminal input and outbound sockets.
+ */
+
 #include "client_signals.h"
 
 #include <errno.h>
@@ -27,6 +32,12 @@ static atomic_int signal_number;
 static volatile sig_atomic_t notification_fd = -1;
 static volatile sig_atomic_t outbound_sockets[OUTBOUND_SOCKET_LIMIT] = {-1, -1};
 
+/**
+ * @brief Records the first cancellation signal and wakes blocked I/O.
+ * @param number Received signal number.
+ * @note The handler uses the preinitialized notification pipe and preserves
+ * errno.
+ */
 static void handle_signal(int number)
 {
     int saved_errno = errno;

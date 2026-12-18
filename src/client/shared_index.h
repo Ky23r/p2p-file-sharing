@@ -1,3 +1,8 @@
+/**
+ * @file shared_index.h
+ * @brief Declares the persistent catalog and its live share operations.
+ */
+
 #ifndef P2P_SHARED_INDEX_H
 #define P2P_SHARED_INDEX_H
 
@@ -18,44 +23,128 @@ typedef struct SharedIndex SharedIndex;
  * pointers are non-NULL unless stated. Stop all users before destroy.
  */
 
-/* Load or reserve an empty catalog on disk, copying path and holding an
- * exclusive .lock until destroy. Returns owned state or NULL/errno. Invalid
- * existing catalog contents are never rewritten during load.
+/**
+ * @brief Loads the catalog and holds its exclusive lock.
+ * @param path Catalog path.
+ * @return Owned catalog state, or NULL with errno set.
+ * @note Copies the path and holds the .lock file until destruction. An invalid
+ * existing catalog is left intact.
  */
 SharedIndex *shared_index_load(const char *path);
-/* Release the lock and state; NULL is safe. Does not delete persisted files. */
+
+/**
+ * @brief Releases the catalog and its file lock.
+ * @param index Catalog to release, or NULL.
+ */
 void shared_index_destroy(SharedIndex *index);
-/* Open a canonical regular file with a wire-valid basename and atomically save it.
- * Returns 0 and copies the entry on success, or -1/errno.
- * Same name/path is idempotent; a different path with that name gives EEXIST.
+
+/**
+ * @brief Adds and persists a readable file in the local catalog.
+ * @param index Open catalog.
+ * @param path Source path to resolve.
+ * @param[out] entry Copy of the saved entry on success.
+ * @return 0 on success or -1 with errno set.
+ * @note Sharing the same name and path again succeeds. A different path with
+ * the same basename fails with EEXIST.
  */
 int shared_index_add(SharedIndex *index, const char *path, SharedFile *entry);
-/* On an explicit retry of a missing path, suspend only the matching active
- * entry. Return its name for UNSHARE and keep its saved path for recovery. */
+
+/**
+ * @brief Makes a matching missing source pending again.
+ * @param index Open catalog.
+ * @param path Source path whose explicit retry failed.
+ * @param[out] entry Copy of the suspended entry, for UNSHARE.
+ * @return true when a matching active publication was suspended.
+ * @note Retains the saved path so the user can share the file again.
+ */
 bool shared_index_suspend_missing(SharedIndex *index, const char *path, SharedFile *entry);
-/* Idempotent removal, 0 or -1/errno. On save failure keep the entry and its
- * announcement unchanged. A successful removal prevents new opens.
+
+/**
+ * @brief Removes a basename from the catalog and persists the change.
+ * @param index Open catalog.
+ * @param name Decoded basename to remove.
+ * @return 0 on success or -1 with errno set.
+ * @note Removing an absent entry is harmless. If saving fails, the entry and
+ * its announcement remain active as before.
  */
 int shared_index_remove(SharedIndex *index, const char *name);
-/* Copy entry at zero-based position; false means it is outside the catalog. */
+
+/**
+ * @brief Copies one catalog entry without handing out internal storage.
+ * @param index Open catalog.
+ * @param position Zero-based entry position.
+ * @param[out] entry Destination for a snapshot.
+ * @return true when the position exists.
+ */
 bool shared_index_get(SharedIndex *index, size_t position, SharedFile *entry);
-/* Going offline revokes all announcements. Going online alone activates none. */
+
+/**
+ * @brief Changes the catalog's login state.
+ * @param index Open catalog.
+ * @param online Whether the control connection is logged in.
+ * @note Going offline revokes all announcements. Going online alone activates
+ * none.
+ */
 void shared_index_set_online(SharedIndex *index, bool online);
-/* Only the CLI publishes. A GET for this name waits for the SHARE reply.
- * Failure preserves an earlier announcement when the session is still live. */
+
+/**
+ * @brief Marks a share publication as awaiting its server reply.
+ * @param index Open catalog.
+ * @param name Decoded basename being advertised.
+ * @note Only the CLI publishes. A GET for this name waits for the SHARE reply.
+ * Failure preserves an earlier announcement when the session is still live.
+ */
 void shared_index_begin_share(SharedIndex *index, const char *name);
+
+/**
+ * @brief Resolves a pending publication and wakes waiting uploaders.
+ * @param index Open catalog.
+ * @param name Decoded basename whose reply arrived.
+ * @param accepted Whether the server accepted SHARE.
+ */
 void shared_index_finish_share(SharedIndex *index, const char *name, bool accepted);
+
+/**
+ * @brief Revokes the matching publication after a source failure.
+ * @param index Open catalog.
+ * @param name Decoded basename to invalidate.
+ * @param generation Publication generation captured by the uploader.
+ */
 void shared_index_invalidate(SharedIndex *index, const char *name, uint64_t generation);
+
+/**
+ * @brief Exposes the event descriptor for pending failure reports.
+ * @param index Open catalog.
+ * @return The borrowed descriptor, valid until catalog destruction.
+ */
 int shared_index_change_fd(SharedIndex *index);
+
+/**
+ * @brief Takes a pending owner report from the catalog.
+ * @param index Open catalog.
+ * @param[out] entry Copy of the entry to report.
+ * @return true if a failure was pending.
+ */
 bool shared_index_next_failure(SharedIndex *index, SharedFile *entry);
-/* Before advertising, verify readability and that EOF agrees with size zero.
- * Closes the source and returns 0 or -1/errno.
+
+/**
+ * @brief Checks that the source is readable and agrees with its advertised
+ * size.
+ * @param path Path to the local source file.
+ * @return 0 on success or -1 with errno set.
+ * @note Reads one byte and checks whether EOF agrees with a zero-length file.
  */
 int shared_file_probe(const char *path);
-/* Require online/announced state. Authorization and opening are atomic with
- * logout/unshare; fd remains usable afterward. Returns caller-owned fd or
- * -1/errno (ENODATA for an inactive share). Copy the generation before open
- * so that a missing source can be reported against the same local share.
+
+/**
+ * @brief Opens the source for an active GET and captures its generation.
+ * @param index Open catalog.
+ * @param name Decoded basename requested by the peer.
+ * @param[out] generation Publication generation, set before opening an active
+ * source.
+ * @return An owned source descriptor, or -1 with errno set.
+ * @note Authorization and opening are atomic with logout or UNSHARE. The
+ * opened descriptor remains usable afterward. An inactive share gives ENODATA.
  */
 int shared_index_open(SharedIndex *index, const char *name, uint64_t *generation);
 

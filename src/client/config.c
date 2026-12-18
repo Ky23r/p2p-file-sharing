@@ -1,3 +1,8 @@
+/**
+ * @file config.c
+ * @brief Loads or creates the persistent numeric client ID.
+ */
+
 #include "config.h"
 #include "protocol.h"
 
@@ -13,7 +18,13 @@
 
 #define ID_DIGITS 10
 
-static int read_id(const char *path, uint32_t *id)
+/**
+ * @brief Reads one unsigned decimal ID from an existing regular file.
+ * @param path Client ID file.
+ * @param[out] id Validated ID, set only after a successful read.
+ * @return 0 on success or -1 with errno set.
+ */
+static int read_client_id(const char *path, uint32_t *id)
 {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
@@ -63,7 +74,13 @@ static int read_id(const char *path, uint32_t *id)
     return 0;
 }
 
-static int create_id(const char *path, uint32_t *id)
+/**
+ * @brief Publishes a random ID file without replacing another client's ID.
+ * @param path Final client ID file path.
+ * @param[out] id Published ID on success.
+ * @return 0 on success or -1 with errno set.
+ */
+static int create_client_id(const char *path, uint32_t *id)
 {
     const char suffix[] = ".tmp.XXXXXX";
     size_t size = strlen(path) + sizeof(suffix);
@@ -103,15 +120,15 @@ static int create_id(const char *path, uint32_t *id)
     return 0;
 }
 
-int load_client_id(const char *path, uint32_t *id)
+int config_load_client_id(const char *path, uint32_t *id)
 {
-    if (read_id(path, id) == 0)
+    if (read_client_id(path, id) == 0)
         return 0;
     if (errno != ENOENT)
         return -1;
-    if (create_id(path, id) == 0)
+    if (create_client_id(path, id) == 0)
         return 0;
     if (errno == EEXIST)
-        return read_id(path, id);
+        return read_client_id(path, id);
     return -1;
 }

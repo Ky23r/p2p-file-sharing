@@ -1,3 +1,8 @@
+/**
+ * @file test_net_io.c
+ * @brief Checks buffered TCP input, framing, and socket write behavior.
+ */
+
 #include "net_io.h"
 
 #include <assert.h>
@@ -19,26 +24,26 @@ static void pair(int fds[2])
 static void test_lines(void)
 {
     int fds[2];
-    net_reader reader;
+    NetReader reader;
     char *line = NULL;
     size_t capacity = 0;
     size_t size;
     pair(fds);
     net_reader_init(&reader, fds[1]);
     const char input[] = "one\r\ntwo\r\n\r\nx\0y\r\nbare\nlast\r\n";
-    assert(send_all(fds[0], input, sizeof(input) - 1) == (ssize_t)sizeof(input) - 1);
+    assert(net_send_all(fds[0], input, sizeof(input) - 1) == (ssize_t)sizeof(input) - 1);
     assert(shutdown(fds[0], SHUT_WR) == 0);
-    assert(recv_line(&reader, &line, &capacity, &size) == NET_LINE_OK);
+    assert(net_read_line(&reader, &line, &capacity, &size) == NET_LINE_OK);
     assert(size == 3 && strcmp(line, "one") == 0);
-    assert(recv_line(&reader, &line, &capacity, &size) == NET_LINE_OK);
+    assert(net_read_line(&reader, &line, &capacity, &size) == NET_LINE_OK);
     assert(size == 3 && strcmp(line, "two") == 0);
-    assert(recv_line(&reader, &line, &capacity, &size) == NET_LINE_OK && size == 0);
-    assert(recv_line(&reader, &line, &capacity, &size) == NET_LINE_OK);
+    assert(net_read_line(&reader, &line, &capacity, &size) == NET_LINE_OK && size == 0);
+    assert(net_read_line(&reader, &line, &capacity, &size) == NET_LINE_OK);
     assert(size == 3 && memcmp(line, "x\0y", 3) == 0);
-    assert(recv_line(&reader, &line, &capacity, &size) == NET_LINE_INVALID);
-    assert(recv_line(&reader, &line, &capacity, &size) == NET_LINE_OK);
+    assert(net_read_line(&reader, &line, &capacity, &size) == NET_LINE_INVALID);
+    assert(net_read_line(&reader, &line, &capacity, &size) == NET_LINE_OK);
     assert(size == 4 && strcmp(line, "last") == 0);
-    assert(recv_line(&reader, &line, &capacity, &size) == NET_LINE_EOF);
+    assert(net_read_line(&reader, &line, &capacity, &size) == NET_LINE_EOF);
     free(line);
     close(fds[0]);
     close(fds[1]);
@@ -50,13 +55,13 @@ static void test_long_line(void)
     char input[16386];
     char *line = NULL;
     size_t capacity = 0, size;
-    net_reader reader;
+    NetReader reader;
     pair(fds);
     memset(input, 'a', sizeof(input) - 2);
     memcpy(input + sizeof(input) - 2, "\r\n", 2);
-    assert(send_all(fds[0], input, sizeof(input)) == sizeof(input));
+    assert(net_send_all(fds[0], input, sizeof(input)) == sizeof(input));
     net_reader_init(&reader, fds[1]);
-    assert(recv_line(&reader, &line, &capacity, &size) == NET_LINE_OK);
+    assert(net_read_line(&reader, &line, &capacity, &size) == NET_LINE_OK);
     assert(size == sizeof(input) - 2 && line[size] == '\0');
     assert(memcmp(line, input, size) == 0);
     free(line);
@@ -67,23 +72,23 @@ static void test_long_line(void)
 static void test_errors(void)
 {
     int fds[2];
-    net_reader reader;
+    NetReader reader;
     char *line = NULL;
     size_t capacity = 0;
     size_t size;
     pair(fds);
-    assert(send_all(fds[0], "partial", 7) == 7);
+    assert(net_send_all(fds[0], "partial", 7) == 7);
     close(fds[0]);
     net_reader_init(&reader, fds[1]);
-    assert(recv_line(&reader, &line, &capacity, &size) == NET_LINE_TRUNCATED);
-    assert(send_all(fds[1], "x", 1) == -1); /* must not raise SIGPIPE */
+    assert(net_read_line(&reader, &line, &capacity, &size) == NET_LINE_TRUNCATED);
+    assert(net_send_all(fds[1], "x", 1) == -1); /* must not raise SIGPIPE */
     close(fds[1]);
     net_reader_init(&reader, -1);
-    assert(recv_line(&reader, &line, &capacity, &size) == NET_LINE_ERROR && errno == EBADF);
+    assert(net_read_line(&reader, &line, &capacity, &size) == NET_LINE_ERROR && errno == EBADF);
     free(line);
-    assert(send_all(-1, "x", 1) == -1 && errno == EBADF);
-    assert(send_all(-1, NULL, 0) == 0);
-    assert(send_all(-1, NULL, 1) == -1 && errno == EINVAL);
+    assert(net_send_all(-1, "x", 1) == -1 && errno == EBADF);
+    assert(net_send_all(-1, NULL, 0) == 0);
+    assert(net_send_all(-1, NULL, 1) == -1 && errno == EINVAL);
 }
 
 typedef struct {
@@ -112,11 +117,11 @@ static void *fragment_writer(void *arg)
     pause_briefly();
     assert(pthread_kill(args->target, SIGUSR1) == 0);
     pause_briefly();
-    assert(send_all(args->fd, "frag", 4) == 4);
+    assert(net_send_all(args->fd, "frag", 4) == 4);
     pause_briefly();
-    assert(send_all(args->fd, "mented\r", 7) == 7);
+    assert(net_send_all(args->fd, "mented\r", 7) == 7);
     pause_briefly();
-    assert(send_all(args->fd, "\nnext\r\n", 7) == 7);
+    assert(net_send_all(args->fd, "\nnext\r\n", 7) == 7);
     return NULL;
 }
 
@@ -124,7 +129,7 @@ static void test_fragmentation_and_eintr(void)
 {
     int fds[2];
     pthread_t writer;
-    net_reader reader;
+    NetReader reader;
     char *line = NULL;
     size_t capacity = 0;
     size_t size;
@@ -136,9 +141,9 @@ static void test_fragmentation_and_eintr(void)
     writer_args args = {fds[0], pthread_self()};
     net_reader_init(&reader, fds[1]);
     assert(pthread_create(&writer, NULL, fragment_writer, &args) == 0);
-    assert(recv_line(&reader, &line, &capacity, &size) == NET_LINE_OK);
+    assert(net_read_line(&reader, &line, &capacity, &size) == NET_LINE_OK);
     assert(size == 10 && strcmp(line, "fragmented") == 0);
-    assert(recv_line(&reader, &line, &capacity, &size) == NET_LINE_OK);
+    assert(net_read_line(&reader, &line, &capacity, &size) == NET_LINE_OK);
     assert(strcmp(line, "next") == 0 && signals_seen > 0);
     free(line);
     assert(pthread_join(writer, NULL) == 0);
@@ -179,7 +184,7 @@ static void test_partial_send(void)
     assert(setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0);
     writer_args args = {fds[1], pthread_self()};
     assert(pthread_create(&thread, NULL, bulk_reader, &args) == 0);
-    assert(send_all(fds[0], data, TRANSFER_SIZE) == TRANSFER_SIZE);
+    assert(net_send_all(fds[0], data, TRANSFER_SIZE) == TRANSFER_SIZE);
     assert(pthread_join(thread, NULL) == 0);
     free(data);
     close(fds[0]);
@@ -189,7 +194,7 @@ static void test_partial_send(void)
 static void test_header_followed_by_binary_body(void)
 {
     int fds[2];
-    net_reader reader;
+    NetReader reader;
     char *header = NULL;
     size_t capacity = 0;
     size_t length;
@@ -197,9 +202,9 @@ static void test_header_followed_by_binary_body(void)
     const unsigned char wire[] = "200 5\r\n\0\nabc";
     pair(fds);
     net_reader_init(&reader, fds[1]);
-    assert(send_all(fds[0], wire, sizeof(wire) - 1) == (ssize_t)sizeof(wire) - 1);
+    assert(net_send_all(fds[0], wire, sizeof(wire) - 1) == (ssize_t)sizeof(wire) - 1);
     assert(shutdown(fds[0], SHUT_WR) == 0);
-    assert(recv_line(&reader, &header, &capacity, &length) == NET_LINE_OK);
+    assert(net_read_line(&reader, &header, &capacity, &length) == NET_LINE_OK);
     assert(strcmp(header, "200 5") == 0);
     free(header);
     assert(net_read(&reader, body, 2) == 2);
@@ -216,15 +221,15 @@ static void test_bounded_line(void)
 {
     int fds[2];
     pair(fds);
-    net_reader reader;
+    NetReader reader;
     net_reader_init(&reader, fds[1]);
     const char wire[] = "abc\r\nabcd";
-    assert(send_all(fds[0], wire, sizeof(wire) - 1) == (ssize_t)sizeof(wire) - 1);
+    assert(net_send_all(fds[0], wire, sizeof(wire) - 1) == (ssize_t)sizeof(wire) - 1);
     char *line = NULL;
     size_t capacity = 0, length;
-    assert(recv_line_bounded(&reader, &line, &capacity, &length, 4) == NET_LINE_OK);
+    assert(net_read_line_bounded(&reader, &line, &capacity, &length, 4) == NET_LINE_OK);
     assert(length == 3 && strcmp(line, "abc") == 0);
-    assert(recv_line_bounded(&reader, &line, &capacity, &length, 3) == NET_LINE_TOO_LONG);
+    assert(net_read_line_bounded(&reader, &line, &capacity, &length, 3) == NET_LINE_TOO_LONG);
     free(line);
     close(fds[0]);
     close(fds[1]);

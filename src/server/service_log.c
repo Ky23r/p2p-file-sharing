@@ -1,3 +1,8 @@
+/**
+ * @file service_log.c
+ * @brief Appends timestamped service records and recovers from partial writes.
+ */
+
 #include "service_log.h"
 
 #include <errno.h>
@@ -10,7 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 
-int service_log_init(service_log *log, const char *path)
+int service_log_init(ServiceLog *log, const char *path)
 {
     int error = pthread_mutex_init(&log->mutex, NULL);
     if (error != 0) {
@@ -56,7 +61,7 @@ fail:
     return -1;
 }
 
-void service_log_write(service_log *log, const char *format, ...)
+void service_log_write(ServiceLog *log, const char *format, ...)
 {
     int saved = errno;
     char timestamp[32];
@@ -112,7 +117,7 @@ void service_log_write(service_log *log, const char *format, ...)
     errno = saved;
 }
 
-void service_log_destroy(service_log *log)
+void service_log_destroy(ServiceLog *log)
 {
     close(log->fd);
     pthread_mutex_destroy(&log->mutex);

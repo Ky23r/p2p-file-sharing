@@ -1,3 +1,8 @@
+/**
+ * @file net_io.c
+ * @brief Implements blocking TCP I/O with persistent buffering across messages.
+ */
+
 #include "net_io.h"
 
 #include <errno.h>
@@ -11,7 +16,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 
-ssize_t send_all(int fd, const void *buffer, size_t size)
+ssize_t net_send_all(int fd, const void *buffer, size_t size)
 {
     const unsigned char *bytes = buffer;
     size_t sent = 0;
@@ -21,22 +26,22 @@ ssize_t send_all(int fd, const void *buffer, size_t size)
         return -1;
     }
     while (sent < size) {
-        ssize_t n = send(fd, bytes + sent, size - sent, MSG_NOSIGNAL);
-        if (n < 0) {
+        ssize_t count = send(fd, bytes + sent, size - sent, MSG_NOSIGNAL);
+        if (count < 0) {
             if (errno == EINTR)
                 continue;
             return -1;
         }
-        if (n == 0) {
+        if (count == 0) {
             errno = EPIPE;
             return -1;
         }
-        sent += (size_t)n;
+        sent += (size_t)count;
     }
     return (ssize_t)sent;
 }
 
-int send_status(int fd, int status)
+int net_send_status(int fd, int status)
 {
     char line[6];
     if (status < 100 || status > 599) {
@@ -44,7 +49,7 @@ int send_status(int fd, int status)
         return -1;
     }
     snprintf(line, sizeof(line), "%d\r\n", status);
-    return send_all(fd, line, sizeof(line) - 1) < 0 ? -1 : 0;
+    return net_send_all(fd, line, sizeof(line) - 1) < 0 ? -1 : 0;
 }
 
 int net_set_io_timeout(int fd)
@@ -65,14 +70,14 @@ int net_enable_keepalive(int fd)
     return setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes));
 }
 
-void net_reader_init(net_reader *reader, int fd)
+void net_reader_init(NetReader *reader, int fd)
 {
     reader->fd = fd;
     reader->next = 0;
     reader->used = 0;
 }
 
-ssize_t net_read(net_reader *reader, void *buffer, size_t size)
+ssize_t net_read(NetReader *reader, void *buffer, size_t size)
 {
     if (reader == NULL || size > (size_t)SSIZE_MAX || (size != 0 && buffer == NULL)) {
         errno = EINVAL;
@@ -94,23 +99,23 @@ ssize_t net_read(net_reader *reader, void *buffer, size_t size)
     return count;
 }
 
-int recv_line_bounded(net_reader *reader, char **line, size_t *capacity, size_t *length,
-                      size_t max_bytes_before_lf)
+int net_read_line_bounded(NetReader *reader, char **line, size_t *capacity, size_t *length,
+                          size_t max_bytes_before_lf)
 {
     size_t count = 0;
 
     for (;;) {
         if (reader->next == reader->used) {
-            ssize_t n = recv(reader->fd, reader->buffer, sizeof(reader->buffer), 0);
-            if (n < 0) {
+            ssize_t received = recv(reader->fd, reader->buffer, sizeof(reader->buffer), 0);
+            if (received < 0) {
                 if (errno == EINTR)
                     continue;
                 return NET_LINE_ERROR;
             }
-            if (n == 0)
+            if (received == 0)
                 return count == 0 ? NET_LINE_EOF : NET_LINE_TRUNCATED;
             reader->next = 0;
-            reader->used = (size_t)n;
+            reader->used = (size_t)received;
         }
         const unsigned char *start = reader->buffer + reader->next;
         size_t available = reader->used - reader->next;
@@ -147,7 +152,7 @@ int recv_line_bounded(net_reader *reader, char **line, size_t *capacity, size_t 
     }
 }
 
-int recv_line(net_reader *reader, char **line, size_t *capacity, size_t *length)
+int net_read_line(NetReader *reader, char **line, size_t *capacity, size_t *length)
 {
-    return recv_line_bounded(reader, line, capacity, length, SIZE_MAX);
+    return net_read_line_bounded(reader, line, capacity, length, SIZE_MAX);
 }

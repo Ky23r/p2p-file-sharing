@@ -1,3 +1,8 @@
+/**
+ * @file server.c
+ * @brief Accepts TCP control connections and dispatches directory requests.
+ */
+
 #include "auth.h"
 #include "net_io.h"
 #include "protocol.h"
@@ -24,22 +29,26 @@
 #define DEFAULT_ACCOUNTS "data/server/accounts.db"
 
 typedef struct {
-    auth_store auth;
-    session_manager sessions;
-    service_log log;
-} server_state;
+    AuthStore auth;
+    SessionManager sessions;
+    ServiceLog log;
+} ServerState;
 
 typedef struct {
-    server_state *server;
-    session *client;
-} worker_args;
+    ServerState *server;
+    ServerSession *client;
+} WorkerArgs;
 
 /* Only the signal handler needs process-global state. Nonblocking self-pipe
  * wakes poll; a full pipe already contains a pending shutdown notification.
  */
 static volatile sig_atomic_t signal_fd = -1;
 
-static void on_shutdown(int signal_number)
+/**
+ * @brief Wakes the server poll loop from the shutdown signal handler.
+ * @param signal_number Received SIGINT or SIGTERM.
+ */
+static void request_shutdown(int signal_number)
 {
     int saved = errno;
     unsigned char byte = (unsigned char)signal_number;
@@ -51,7 +60,12 @@ static void on_shutdown(int signal_number)
     errno = saved;
 }
 
-static void usage(FILE *stream, const char *program)
+/**
+ * @brief Prints command-line options and defaults.
+ * @param stream Output stream.
+ * @param program Executable name.
+ */
+static void print_usage(FILE *stream, const char *program)
 {
     fprintf(stream, "Usage: %s [--bind IPv4] [--port 1..65535] [--accounts PATH] [--log PATH]\n"
             "       %s --help\n"
@@ -64,7 +78,14 @@ static void usage(FILE *stream, const char *program)
             DEFAULT_ACCOUNTS, SOCKET_TIMEOUT_SECONDS);
 }
 
-static bool decimal(const char *text, uint32_t maximum, uint32_t *value)
+/**
+ * @brief Parses a decimal field within a 32-bit bound.
+ * @param text NUL-terminated token.
+ * @param maximum Largest allowed value.
+ * @param[out] value Parsed value on success.
+ * @return true when the token is valid.
+ */
+static bool parse_uint32(const char *text, uint32_t maximum, uint32_t *value)
 {
     uint64_t result;
     if (!protocol_parse_uint64(text, maximum, &result))
@@ -73,7 +94,12 @@ static bool decimal(const char *text, uint32_t maximum, uint32_t *value)
     return true;
 }
 
-static int auth_response(enum auth_result result)
+/**
+ * @brief Maps an authentication result to its wire status.
+ * @param result Result from the account store.
+ * @return Numeric protocol status.
+ */
+static int auth_status_code(enum auth_result result)
 {
     switch (result) {
     case AUTH_OK: return STATUS_OK;
@@ -85,7 +111,12 @@ static int auth_response(enum auth_result result)
     return STATUS_INTERNAL_ERROR;
 }
 
-static int session_response(enum session_result result)
+/**
+ * @brief Maps a session result to its wire status.
+ * @param result Result from the session manager.
+ * @return Numeric protocol status.
+ */
+static int session_status_code(enum session_result result)
 {
     switch (result) {
     case SESSION_OK: return STATUS_OK;
@@ -97,12 +128,26 @@ static int session_response(enum session_result result)
     return STATUS_INTERNAL_ERROR;
 }
 
-static int dispatch(server_state *server, session *client, const char *command,
-                    char *line, size_t length, file_match **matches, size_t *match_count,
-                    const char **username, char *detail, size_t detail_capacity)
+/**
+ * @brief Validates one command and applies the requested directory operation.
+ * @param server Shared directory server state.
+ * @param client Requesting session.
+ * @param command Canonical control verb.
+ * @param[in,out] line Mutable request text without CRLF.
+ * @param length Request length in bytes.
+ * @param[out] matches Snapshot allocated on a successful SEARCH.
+ * @param[out] match_count Number of rows in the SEARCH snapshot.
+ * @param[out] username Borrowed username on successful registration or login.
+ * @param[out] detail Validated fields to include in the service log.
+ * @param detail_capacity Size of detail, including NUL.
+ * @return Status sent by the worker, along with any SEARCH rows.
+ */
+static int dispatch_command(ServerState *server, ServerSession *client, const char *command,
+                            char *line, size_t length, FileMatch **matches, size_t *match_count,
+                            const char **username, char *detail, size_t detail_capacity)
 {
     char *args[3];
-    size_t count = protocol_tokens(line, length, args, sizeof(args) / sizeof(args[0]));
+    size_t count = protocol_split_tokens(line, length, args, sizeof(args) / sizeof(args[0]));
     if (count == 0)
         return STATUS_BAD_REQUEST;
 
@@ -118,21 +163,21 @@ static int dispatch(server_state *server, session *client, const char *command,
             if (!registering) {
                 enum session_result login = session_login(&server->sessions, client);
                 if (login != SESSION_OK)
-                    return session_response(login);
+                    return session_status_code(login);
             }
             *username = args[1];
         }
-        return auth_response(result);
+        return auth_status_code(result);
     }
     if (strcmp(command, CMD_HELLO) == 0) {
         uint32_t id, port;
-        if (count != 3 || !decimal(args[1], UINT32_MAX, &id) ||
-            !decimal(args[2], UINT16_MAX, &port) || port == 0)
+        if (count != 3 || !parse_uint32(args[1], UINT32_MAX, &id) ||
+            !parse_uint32(args[2], UINT16_MAX, &port) || port == 0)
             return STATUS_BAD_REQUEST;
         enum session_result result = session_hello(&server->sessions, client, id, (uint16_t)port);
         if (result == SESSION_OK)
             snprintf(detail, detail_capacity, "client_id=%" PRIu32 " port=%u", id, (unsigned)port);
-        return session_response(result);
+        return session_status_code(result);
     }
     if (strcmp(command, CMD_LOGOUT) == 0) {
         if (count != 1)
@@ -142,17 +187,17 @@ static int dispatch(server_state *server, session *client, const char *command,
     char decoded[PROTOCOL_FILENAME_MAX + 1];
     if (strcmp(command, CMD_SHARE) == 0) {
         uint32_t id;
-        if (count != 3 || !decimal(args[1], UINT32_MAX, &id) ||
+        if (count != 3 || !parse_uint32(args[1], UINT32_MAX, &id) ||
             !protocol_decode_filename(args[2], decoded, sizeof(decoded)))
             return STATUS_BAD_REQUEST;
         enum session_result result = session_share(&server->sessions, client, id, args[2]);
         if (result == SESSION_OK)
             snprintf(detail, detail_capacity, "client_id=%" PRIu32 " filename=%s", id, args[2]);
-        return session_response(result);
+        return session_status_code(result);
     }
     if (strcmp(command, CMD_REPORT) == 0) {
         uint32_t owner;
-        if (count != 3 || !decimal(args[1], UINT32_MAX, &owner) ||
+        if (count != 3 || !parse_uint32(args[1], UINT32_MAX, &owner) ||
             !protocol_decode_filename(args[2], decoded, sizeof(decoded)))
             return STATUS_BAD_REQUEST;
         if (!session_authenticated(&server->sessions, client))
@@ -162,7 +207,7 @@ static int dispatch(server_state *server, session *client, const char *command,
         snprintf(detail, detail_capacity, "client_id=%" PRIu32 " owner=%" PRIu32 " filename=%s",
                  client->client_id, owner, args[2]);
         if (client->client_id == owner)
-            return session_response(session_unshare(&server->sessions, client, args[2]));
+            return session_status_code(session_unshare(&server->sessions, client, args[2]));
         return STATUS_OK;
     }
     if (strcmp(command, CMD_UNSHARE) == 0 || strcmp(command, CMD_SEARCH) == 0) {
@@ -174,16 +219,21 @@ static int dispatch(server_state *server, session *client, const char *command,
             session_unshare(&server->sessions, client, args[1]);
         if (result == SESSION_OK)
             snprintf(detail, detail_capacity, "filename=%s", args[1]);
-        return session_response(result);
+        return session_status_code(result);
     }
     return STATUS_BAD_REQUEST;
 }
 
+/**
+ * @brief Reads and handles requests for one accepted control session.
+ * @param argument Owned worker arguments transferred by accept_client().
+ * @return NULL when the session ends.
+ */
 static void *client_worker(void *argument)
 {
-    worker_args args = *(worker_args *)argument;
+    WorkerArgs args = *(WorkerArgs *)argument;
     free(argument);
-    net_reader reader;
+    NetReader reader;
     char *line = NULL;
     size_t capacity = 0, length;
     int fd = args.client->fd;
@@ -192,7 +242,7 @@ static void *client_worker(void *argument)
     struct pollfd incoming = {fd, POLLIN, 0};
     for (;;) {
         /* Wait for the first byte without the receive timeout. Once a request
-         * starts, recv_line bounds waits for the rest of it. */
+         * starts, the socket receive timeout applies to subsequent reads. */
         if (reader.next == reader.used) {
             int ready;
             do {
@@ -201,26 +251,26 @@ static void *client_worker(void *argument)
             if (ready < 0)
                 break;
         }
-        int result = recv_line_bounded(&reader, &line, &capacity, &length, CONTROL_LINE_MAX);
+        int result = net_read_line_bounded(&reader, &line, &capacity, &length, CONTROL_LINE_MAX);
         if (result == NET_LINE_TOO_LONG) {
             service_log_write(&args.server->log,
                               "REQUEST fd=%d ip=%s command=UNKNOWN result=%d reason=LINE_TOO_LONG",
                               fd, args.client->ip, STATUS_BAD_REQUEST);
-            (void)send_status(fd, STATUS_BAD_REQUEST);
+            (void)net_send_status(fd, STATUS_BAD_REQUEST);
             break;
         }
         if (result != NET_LINE_OK && result != NET_LINE_INVALID)
             break;
 
-        const char *command = result == NET_LINE_OK ? protocol_command(line, length) : NULL;
+        const char *command = result == NET_LINE_OK ? protocol_parse_command(line, length) : NULL;
         const char *username = NULL;
         int status = STATUS_BAD_REQUEST;
-        file_match *matches = NULL;
+        FileMatch *matches = NULL;
         size_t match_count = 0;
         char detail[PROTOCOL_FILENAME_TOKEN_MAX + 64] = "";
         if (command != NULL && strcmp(command, CMD_GET) != 0) {
-            status = dispatch(args.server, args.client, command, line, length, &matches, &match_count,
-                              &username, detail, sizeof(detail));
+            status = dispatch_command(args.server, args.client, command, line, length,
+                                      &matches, &match_count, &username, detail, sizeof(detail));
         }
         service_log_write(&args.server->log, "REQUEST fd=%d ip=%s command=%s result=%d%s%s%s%s",
                           fd, args.client->ip, command != NULL ? command : "UNKNOWN", status,
@@ -233,14 +283,14 @@ static void *client_worker(void *argument)
         if (status == STATUS_OK && strcmp(command, CMD_SEARCH) == 0) {
             char record[64];
             int length = snprintf(record, sizeof(record), "%d %zu" CRLF, status, match_count);
-            sent = send_all(fd, record, (size_t)length) >= 0;
+            sent = net_send_all(fd, record, (size_t)length) >= 0;
             for (size_t i = 0; sent && i < match_count; ++i) {
                 length = snprintf(record, sizeof(record), "%" PRIu32 " %s %u" CRLF,
                                   matches[i].client_id, matches[i].ip, (unsigned)matches[i].port);
-                sent = send_all(fd, record, (size_t)length) >= 0;
+                sent = net_send_all(fd, record, (size_t)length) >= 0;
             }
         } else {
-            sent = send_status(fd, status) == 0;
+            sent = net_send_status(fd, status) == 0;
         }
         free(matches);
         if (!sent)
@@ -256,7 +306,13 @@ static void *client_worker(void *argument)
     return NULL;
 }
 
-static int fd_flags(int fd, bool nonblocking)
+/**
+ * @brief Sets close-on-exec and optionally nonblocking mode.
+ * @param fd Open descriptor.
+ * @param nonblocking Whether to enable nonblocking I/O.
+ * @return 0 on success or -1 with errno set.
+ */
+static int set_descriptor_flags(int fd, bool nonblocking)
 {
     if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0)
         return -1;
@@ -268,6 +324,11 @@ static int fd_flags(int fd, bool nonblocking)
     return 0;
 }
 
+/**
+ * @brief Creates the required directory or verifies that it exists.
+ * @param path Directory path.
+ * @return 0 on success or -1 with errno set.
+ */
 static int ensure_directory(const char *path)
 {
     if (mkdir(path, 0700) == 0)
@@ -284,13 +345,18 @@ static int ensure_directory(const char *path)
     return 0;
 }
 
-static int listener_create(const struct sockaddr_in *address)
+/**
+ * @brief Creates the server's IPv4 listening socket.
+ * @param address Address and port to bind.
+ * @return An owned listener, or -1 with errno set.
+ */
+static int open_listener(const struct sockaddr_in *address)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
         return -1;
     int reuse = 1;
-    if (fd_flags(fd, true) != 0 ||
+    if (set_descriptor_flags(fd, true) != 0 ||
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) != 0 ||
         bind(fd, (const struct sockaddr *)address, sizeof(*address)) != 0 ||
         listen(fd, SOMAXCONN) != 0) {
@@ -302,7 +368,12 @@ static int listener_create(const struct sockaddr_in *address)
     return fd;
 }
 
-static void accept_client(int listener, server_state *server)
+/**
+ * @brief Accepts a connection and transfers it to a dedicated worker.
+ * @param listener Server listening socket.
+ * @param server Shared directory server state.
+ */
+static void accept_client(int listener, ServerState *server)
 {
     struct sockaddr_in peer;
     socklen_t size = sizeof(peer);
@@ -317,22 +388,22 @@ static void accept_client(int listener, server_state *server)
     }
     char ip[INET_ADDRSTRLEN];
     if (net_set_io_timeout(fd) != 0 ||
-        fd_flags(fd, false) != 0 ||
+        set_descriptor_flags(fd, false) != 0 ||
         net_enable_keepalive(fd) != 0 ||
         inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip)) == NULL) {
-        (void)send_status(fd, STATUS_UNAVAILABLE);
+        (void)net_send_status(fd, STATUS_UNAVAILABLE);
         close(fd);
         return;
     }
-    session *client = session_add(&server->sessions, fd, ip);
+    ServerSession *client = session_add(&server->sessions, fd, ip);
     if (client == NULL) {
-        (void)send_status(fd, STATUS_UNAVAILABLE);
+        (void)net_send_status(fd, STATUS_UNAVAILABLE);
         close(fd);
         return;
     }
-    worker_args *args = malloc(sizeof(*args));
+    WorkerArgs *args = malloc(sizeof(*args));
     if (args == NULL) {
-        (void)send_status(fd, STATUS_UNAVAILABLE);
+        (void)net_send_status(fd, STATUS_UNAVAILABLE);
         session_remove(&server->sessions, client);
         return;
     }
@@ -352,21 +423,27 @@ static void accept_client(int listener, server_state *server)
     }
     if (error != 0) {
         free(args);
-        (void)send_status(fd, STATUS_UNAVAILABLE);
+        (void)net_send_status(fd, STATUS_UNAVAILABLE);
         session_remove(&server->sessions, client);
     }
 }
 
-static int serve(int listener, server_state *server)
+/**
+ * @brief Polls the listener and shutdown pipe until the server stops.
+ * @param listener Server listening socket.
+ * @param server Shared directory server state.
+ * @return 0 after shutdown or -1 on error.
+ */
+static int run_server(int listener, ServerState *server)
 {
     int notification[2];
     if (pipe(notification) != 0)
         return -1;
     int result = -1;
-    if (fd_flags(notification[0], true) != 0 || fd_flags(notification[1], true) != 0)
+    if (set_descriptor_flags(notification[0], true) != 0 || set_descriptor_flags(notification[1], true) != 0)
         goto close_pipe;
     struct sigaction action = {0};
-    action.sa_handler = on_shutdown;
+    action.sa_handler = request_shutdown;
     sigemptyset(&action.sa_mask);
     signal_fd = notification[1];
     if (sigaction(SIGINT, &action, NULL) != 0 || sigaction(SIGTERM, &action, NULL) != 0)
@@ -404,6 +481,12 @@ close_pipe:
     return result;
 }
 
+/**
+ * @brief Validates startup options and owns the server lifecycle.
+ * @param argc Argument count.
+ * @param argv Command-line arguments.
+ * @return EXIT_SUCCESS on help or orderly shutdown, otherwise EXIT_FAILURE.
+ */
 int main(int argc, char **argv)
 {
     const char *ip = DEFAULT_SERVER_IP;
@@ -411,18 +494,18 @@ int main(int argc, char **argv)
     const char *log_path = NULL;
     uint32_t port = DEFAULT_SERVER_PORT;
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-        usage(stdout, argv[0]);
+        print_usage(stdout, argv[0]);
         return 0;
     }
     for (int i = 1; i < argc; i += 2) {
         if (i + 1 == argc) {
-            usage(stderr, argv[0]);
+            print_usage(stderr, argv[0]);
             return 1;
         }
         if (strcmp(argv[i], "--bind") == 0)
             ip = argv[i + 1];
         else if (strcmp(argv[i], "--port") == 0) {
-            if (!decimal(argv[i + 1], UINT16_MAX, &port) || port == 0) {
+            if (!parse_uint32(argv[i + 1], UINT16_MAX, &port) || port == 0) {
                 fputs("Invalid port\n", stderr);
                 return 1;
             }
@@ -431,7 +514,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--log") == 0)
             log_path = argv[i + 1];
         else {
-            usage(stderr, argv[0]);
+            print_usage(stderr, argv[0]);
             return 1;
         }
     }
@@ -447,7 +530,7 @@ int main(int argc, char **argv)
         perror("account directory");
         return 1;
     }
-    server_state server;
+    ServerState server;
     if (auth_init(&server.auth, accounts) != 0) {
         perror("account storage");
         return 1;
@@ -483,13 +566,13 @@ int main(int argc, char **argv)
         return 1;
     }
     service_log_write(&server.log, "START bind=%s port=%u", ip, port);
-    int listener = listener_create(&address);
+    int listener = open_listener(&address);
     int result = -1;
     if (listener < 0)
         perror("listen");
     else {
         printf("Listening on %s:%u\n", ip, port);
-        result = serve(listener, &server);
+        result = run_server(listener, &server);
         if (result != 0)
             perror("server loop");
         close(listener);

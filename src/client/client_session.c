@@ -1,3 +1,8 @@
+/**
+ * @file client_session.c
+ * @brief Serializes control exchanges and tracks the client's published shares.
+ */
+
 #define _GNU_SOURCE
 #include "client_session.h"
 #include "net_io.h"
@@ -20,7 +25,7 @@
 #include <unistd.h>
 
 struct ClientSession {
-    net_reader server;
+    NetReader server;
     char *response;
     size_t response_capacity;
     pthread_mutex_t mutex;
@@ -39,7 +44,11 @@ struct ClientSession {
     char search_name[FILE_NAME_CAP];
 };
 
-/* Functions ending in _locked hold the mutex while the monitor is running. */
+/**
+ * @brief Clears the login state, search results, and active publications.
+ * @note Functions ending in _locked hold the mutex while the monitor is
+ * running.
+ */
 static void deactivate_locked(ClientSession *client)
 {
     client->logged_in = false;
@@ -47,6 +56,7 @@ static void deactivate_locked(ClientSession *client)
     shared_index_set_online(client->index, false);
 }
 
+/** @brief Marks the session failed and notifies the input loop once. */
 static void close_failed_session_locked(ClientSession *client)
 {
     if (client->failed)
@@ -61,7 +71,11 @@ static void close_failed_session_locked(ClientSession *client)
     } while (written < 0 && errno == EINTR);
 }
 
-static enum request_result fail_locked(ClientSession *client)
+/**
+ * @brief Closes a failed control exchange and reports a terminal error.
+ * @return REQUEST_FAILED.
+ */
+static enum request_result fail_request_locked(ClientSession *client)
 {
     close_failed_session_locked(client);
     if (!client->stopping && client_signals_number(client->signals) == 0)
@@ -69,15 +83,28 @@ static enum request_result fail_locked(ClientSession *client)
     return REQUEST_FAILED;
 }
 
+/**
+ * @brief Reads one control response line through the connection's buffer.
+ * @param client Control session with its mutex held.
+ * @param[out] length Response length without CRLF.
+ * @return The buffered line reader result.
+ */
 static int read_response_locked(ClientSession *client, size_t *length)
 {
-    int status = recv_line_bounded(&client->server, &client->response, &client->response_capacity,
+    int status = net_read_line_bounded(&client->server, &client->response, &client->response_capacity,
                                    length, CONTROL_LINE_MAX);
     if (status != NET_LINE_OK)
-        fail_locked(client);
+        fail_request_locked(client);
     return status;
 }
 
+/**
+ * @brief Handles an error status allowed by the originating command.
+ * @param client Control session with its mutex held.
+ * @param command Verb used for the request.
+ * @param status Numeric response status.
+ * @return REQUEST_REJECTED for a recoverable reply, otherwise REQUEST_FAILED.
+ */
 static enum request_result error_response_locked(ClientSession *client, const char *command, int status)
 {
     bool registering = strcmp(command, CMD_REGISTER) == 0;
@@ -118,31 +145,46 @@ static enum request_result error_response_locked(ClientSession *client, const ch
         }
         break;
     }
-    return fail_locked(client);
+    return fail_request_locked(client);
 }
 
-static bool request_locked(ClientSession *client, const char *request, size_t *length)
+/**
+ * @brief Sends one request and receives the first response line.
+ * @param client Control session with its mutex held.
+ * @param request Complete request with CRLF.
+ * @param[out] length First response line length without CRLF.
+ * @return true after reading the first valid response line.
+ */
+static bool send_request_locked(ClientSession *client, const char *request, size_t *length)
 {
     if (client->failed)
         return false;
-    if (send_all(client->server.fd, request, strlen(request)) < 0) {
-        fail_locked(client);
+    if (net_send_all(client->server.fd, request, strlen(request)) < 0) {
+        fail_request_locked(client);
         return false;
     }
     return read_response_locked(client, length) == NET_LINE_OK;
 }
 
-static enum request_result exchange_locked(ClientSession *client, const char *command,
+/**
+ * @brief Runs a command exchange expecting one bare status.
+ * @param client Control session with its mutex held.
+ * @param command Verb used for the request.
+ * @param request Complete request with CRLF.
+ * @return The request outcome.
+ */
+static enum request_result exchange_status_locked(ClientSession *client, const char *command,
                                            const char *request)
 {
     size_t length;
-    if (!request_locked(client, request, &length))
+    if (!send_request_locked(client, request, &length))
         return REQUEST_FAILED;
-    int status = protocol_status(client->response, length);
+    int status = protocol_parse_status(client->response, length);
     return status == STATUS_OK ? REQUEST_OK : error_response_locked(client, command, status);
 }
 
-static enum request_result withdraw(ClientSession *client, const char *name)
+/** @brief Sends an UNSHARE if the client is still logged in. */
+static enum request_result withdraw_share(ClientSession *client, const char *name)
 {
     char token[FILE_NAME_TOKEN_CAP];
     if (!protocol_encode_filename(name, token, sizeof(token)))
@@ -152,7 +194,7 @@ static enum request_result withdraw(ClientSession *client, const char *name)
     if (client->logged_in) {
         char request[FILE_NAME_TOKEN_CAP + sizeof(CMD_UNSHARE " " CRLF)];
         snprintf(request, sizeof(request), CMD_UNSHARE " %s" CRLF, token);
-        result = exchange_locked(client, CMD_UNSHARE, request);
+        result = exchange_status_locked(client, CMD_UNSHARE, request);
         if (result == REQUEST_REJECTED)
             fprintf(stderr, "Server rejected the withdrawal of %s. Retry with unshare.\n", name);
     }
@@ -160,21 +202,30 @@ static enum request_result withdraw(ClientSession *client, const char *name)
     return result;
 }
 
-static enum request_result share_failed(ClientSession *client, const char *path, int error)
+/**
+ * @brief Reports a local share error and withdraws a matching missing source.
+ */
+static enum request_result handle_share_failure(ClientSession *client, const char *path, int error)
 {
     fprintf(stderr, "Cannot share file: %s.\n", path == NULL ? "missing path" : strerror(error));
     SharedFile missing;
     if (path != NULL && error == ENOENT && shared_index_suspend_missing(client->index, path, &missing)) {
-        if (withdraw(client, missing.name) == REQUEST_FAILED)
+        if (withdraw_share(client, missing.name) == REQUEST_FAILED)
             return REQUEST_FAILED;
         fprintf(stderr, "Share %s is pending. Restore the file and share it again.\n", missing.name);
     }
     return REQUEST_REJECTED;
 }
 
-/* Only the CLI changes catalog membership. Keep disk reads outside the
- * control lock so disconnect and source invalidations remain observable. */
-static enum request_result publish(ClientSession *client, const SharedFile *entry)
+/**
+ * @brief Checks and advertises one saved share.
+ * @param client Active control session.
+ * @param entry Snapshot of the file to advertise.
+ * @return The request outcome.
+ * @note Only the CLI changes catalog membership. Keep disk reads outside the
+ * control lock so disconnect and source invalidations remain observable.
+ */
+static enum request_result publish_share(ClientSession *client, const SharedFile *entry)
 {
     char token[FILE_NAME_TOKEN_CAP];
     if (!protocol_encode_filename(entry->name, token, sizeof(token))) {
@@ -182,14 +233,14 @@ static enum request_result publish(ClientSession *client, const SharedFile *entr
         return REQUEST_REJECTED;
     }
     if (shared_file_probe(entry->path) != 0)
-        return share_failed(client, entry->path, errno);
+        return handle_share_failure(client, entry->path, errno);
     char request[FILE_NAME_TOKEN_CAP + 32];
     snprintf(request, sizeof(request), CMD_SHARE " %" PRIu32 " %s" CRLF, client->id, token);
     pthread_mutex_lock(&client->mutex);
     enum request_result result = REQUEST_FAILED;
     if (client->logged_in) {
         shared_index_begin_share(client->index, entry->name);
-        result = exchange_locked(client, CMD_SHARE, request);
+        result = exchange_status_locked(client, CMD_SHARE, request);
         shared_index_finish_share(client->index, entry->name, result == REQUEST_OK);
         if (result == REQUEST_OK)
             puts("Shared");
@@ -198,15 +249,19 @@ static enum request_result publish(ClientSession *client, const SharedFile *entr
     return result;
 }
 
-static enum request_result republish(ClientSession *client)
+/** @brief Advertises saved, readable files after login. */
+static enum request_result republish_shares(ClientSession *client)
 {
     SharedFile entry;
     for (size_t i = 0; shared_index_get(client->index, i, &entry); ++i)
-        if (client->failed || publish(client, &entry) == REQUEST_FAILED)
+        if (client->failed || publish_share(client, &entry) == REQUEST_FAILED)
             return REQUEST_FAILED;
     return REQUEST_OK;
 }
 
+/**
+ * @brief Sends a transfer failure report if the control session is usable.
+ */
 static void report_locked(ClientSession *client, uint32_t owner, const char *name)
 {
     char token[FILE_NAME_TOKEN_CAP], request[FILE_NAME_TOKEN_CAP + 32];
@@ -215,11 +270,16 @@ static void report_locked(ClientSession *client, uint32_t owner, const char *nam
         return;
     snprintf(request, sizeof(request), CMD_REPORT " %" PRIu32 " %s" CRLF, owner, token);
     size_t length;
-    if (request_locked(client, request, &length) && protocol_status(client->response, length) != STATUS_OK)
-        fail_locked(client);
+    if (send_request_locked(client, request, &length) && protocol_parse_status(client->response, length) != STATUS_OK)
+        fail_request_locked(client);
 }
 
-static void *monitor_control(void *argument)
+/**
+ * @brief Watches for control failures and pending owner reports.
+ * @param argument Borrowed ClientSession, valid until the monitor joins.
+ * @return NULL at worker exit.
+ */
+static void *control_monitor_main(void *argument)
 {
     ClientSession *client = argument;
     struct pollfd events[] = {
@@ -233,7 +293,7 @@ static void *monitor_control(void *argument)
         if (ready < 0 || events[0].revents != 0 || !(events[1].revents & POLLIN)) {
             pthread_mutex_lock(&client->mutex);
             if (!client->stopping && !client->failed)
-                fail_locked(client);
+                fail_request_locked(client);
             pthread_mutex_unlock(&client->mutex);
             break;
         }
@@ -280,7 +340,7 @@ ClientSession *client_session_start(int fd, uint32_t id, uint16_t port,
     }
     char request[64];
     snprintf(request, sizeof(request), CMD_HELLO " %" PRIu32 " %u" CRLF, id, (unsigned)port);
-    if (exchange_locked(client, CMD_HELLO, request) != REQUEST_OK) {
+    if (exchange_status_locked(client, CMD_HELLO, request) != REQUEST_OK) {
         error = EPROTO;
         goto close_failure;
     }
@@ -289,7 +349,7 @@ ClientSession *client_session_start(int fd, uint32_t id, uint16_t port,
         error = errno;
         goto close_failure;
     }
-    error = pthread_create(&client->monitor, NULL, monitor_control, client);
+    error = pthread_create(&client->monitor, NULL, control_monitor_main, client);
     int mask_error = pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
     if (error == 0 && mask_error != 0) {
         client_session_stop(client);
@@ -336,13 +396,13 @@ int client_session_failure_fd(ClientSession *client)
     return client->failure[0];
 }
 
-enum request_result client_account(ClientSession *client, char *request, size_t capacity,
+enum request_result client_session_account(ClientSession *client, char *request, size_t capacity,
                                    bool registering)
 {
     pthread_mutex_lock(&client->mutex);
     enum request_result result = REQUEST_REJECTED;
     if (strlen(request) <= CONTROL_LINE_MAX + 1U)
-        result = exchange_locked(client, registering ? CMD_REGISTER : CMD_LOGIN, request);
+        result = exchange_status_locked(client, registering ? CMD_REGISTER : CMD_LOGIN, request);
     else
         fputs("Account request is too long.\n", stderr);
     OPENSSL_cleanse(request, capacity);
@@ -354,13 +414,13 @@ enum request_result client_account(ClientSession *client, char *request, size_t 
         }
     }
     pthread_mutex_unlock(&client->mutex);
-    return result == REQUEST_OK && !registering ? republish(client) : result;
+    return result == REQUEST_OK && !registering ? republish_shares(client) : result;
 }
 
-enum request_result client_logout(ClientSession *client)
+enum request_result client_session_logout(ClientSession *client)
 {
     pthread_mutex_lock(&client->mutex);
-    enum request_result result = exchange_locked(client, CMD_LOGOUT, CMD_LOGOUT CRLF);
+    enum request_result result = exchange_status_locked(client, CMD_LOGOUT, CMD_LOGOUT CRLF);
     if (result == REQUEST_OK) {
         deactivate_locked(client);
         puts("Logged out");
@@ -369,23 +429,23 @@ enum request_result client_logout(ClientSession *client)
     return result;
 }
 
-enum request_result client_share(ClientSession *client, const char *path)
+enum request_result client_session_share(ClientSession *client, const char *path)
 {
     SharedFile entry;
     if (path == NULL || shared_index_add(client->index, path, &entry) != 0)
-        return share_failed(client, path, errno);
+        return handle_share_failure(client, path, errno);
     pthread_mutex_lock(&client->mutex);
     bool online = client->logged_in;
     pthread_mutex_unlock(&client->mutex);
     if (client->failed)
         return REQUEST_FAILED;
     if (online)
-        return publish(client, &entry);
+        return publish_share(client, &entry);
     printf("Saved %s\n", entry.name);
     return REQUEST_OK;
 }
 
-enum request_result client_unshare(ClientSession *client, const char *name)
+enum request_result client_session_unshare(ClientSession *client, const char *name)
 {
     if (!protocol_valid_filename(name)) {
         fputs("Invalid shared filename.\n", stderr);
@@ -395,25 +455,32 @@ enum request_result client_unshare(ClientSession *client, const char *name)
         fprintf(stderr, "Cannot save share removal: %s.\n", strerror(errno));
         return REQUEST_REJECTED;
     }
-    enum request_result result = withdraw(client, name);
+    enum request_result result = withdraw_share(client, name);
     if (result == REQUEST_OK)
         puts("Unshared");
     return result;
 }
 
-void client_shares(ClientSession *client)
+void client_session_list_shares(ClientSession *client)
 {
     SharedFile entry;
     for (size_t i = 0; shared_index_get(client->index, i, &entry); ++i)
         printf("%s (%s)\n", entry.name, entry.announced ? "shared" : "pending");
 }
 
-static bool parse_result(char *line, size_t length, FileSearchResult *result)
+/**
+ * @brief Parses one directory endpoint from a SEARCH reply.
+ * @param[in,out] line Mutable row without CRLF.
+ * @param length Row length in bytes.
+ * @param[out] result Validated ID, address, and port on success.
+ * @return true for a valid result row.
+ */
+static bool parse_search_row(char *line, size_t length, FileSearchResult *result)
 {
     char *tokens[3];
     uint64_t id, port;
     struct in_addr address;
-    if (protocol_tokens(line, length, tokens, 3) != 3 ||
+    if (protocol_split_tokens(line, length, tokens, 3) != 3 ||
         !protocol_parse_uint64(tokens[0], UINT32_MAX, &id) ||
         inet_pton(AF_INET, tokens[1], &address) != 1 ||
         !protocol_parse_uint64(tokens[2], UINT16_MAX, &port) || port == 0)
@@ -424,7 +491,7 @@ static bool parse_result(char *line, size_t length, FileSearchResult *result)
     return true;
 }
 
-enum request_result client_search(ClientSession *client, const char *query)
+enum request_result client_session_search(ClientSession *client, const char *query)
 {
     pthread_mutex_lock(&client->mutex);
     client->result_count = 0;
@@ -441,21 +508,21 @@ enum request_result client_search(ClientSession *client, const char *query)
     char request[FILE_NAME_TOKEN_CAP + sizeof(CMD_SEARCH " " CRLF)];
     snprintf(request, sizeof(request), CMD_SEARCH " %s" CRLF, token);
     size_t length;
-    if (!request_locked(client, request, &length)) {
+    if (!send_request_locked(client, request, &length)) {
         result = REQUEST_FAILED;
         goto unlock;
     }
     if (length == 3) {
-        result = error_response_locked(client, CMD_SEARCH, protocol_status(client->response, length));
+        result = error_response_locked(client, CMD_SEARCH, protocol_parse_status(client->response, length));
         goto unlock;
     }
     char *fields[2];
     uint64_t count;
-    if (protocol_tokens(client->response, length, fields, 2) != 2 ||
-        protocol_status(fields[0], strlen(fields[0])) != STATUS_OK ||
+    if (protocol_split_tokens(client->response, length, fields, 2) != 2 ||
+        protocol_parse_status(fields[0], strlen(fields[0])) != STATUS_OK ||
         !protocol_parse_uint64(fields[1], UINT32_MAX, &count) ||
         count > SIZE_MAX / sizeof(*client->results)) {
-        result = fail_locked(client);
+        result = fail_request_locked(client);
         goto unlock;
     }
     for (size_t i = 0; i < count; ++i) {
@@ -464,21 +531,21 @@ enum request_result client_search(ClientSession *client, const char *query)
             goto unlock;
         }
         FileSearchResult entry = {0};
-        if (!parse_result(client->response, length, &entry) || entry.client_id == client->id ||
+        if (!parse_search_row(client->response, length, &entry) || entry.client_id == client->id ||
             (i != 0 && client->results[i - 1].client_id >= entry.client_id)) {
-            result = fail_locked(client);
+            result = fail_request_locked(client);
             goto unlock;
         }
         if (i == client->result_capacity) {
             size_t capacity = client->result_capacity;
             if (capacity > SIZE_MAX / sizeof(*client->results) / 2) {
-                result = fail_locked(client);
+                result = fail_request_locked(client);
                 goto unlock;
             }
             size_t grown = capacity == 0 ? 8 : capacity * 2;
             FileSearchResult *results = realloc(client->results, grown * sizeof(*results));
             if (results == NULL) {
-                result = fail_locked(client);
+                result = fail_request_locked(client);
                 goto unlock;
             }
             client->results = results;
@@ -500,7 +567,7 @@ unlock:
     return result;
 }
 
-enum request_result client_download(ClientSession *client, const char *number)
+enum request_result client_session_download(ClientSession *client, const char *number)
 {
     static const char *const errors[] = {
         [DOWNLOAD_LOCAL_ERROR] = "local file error",

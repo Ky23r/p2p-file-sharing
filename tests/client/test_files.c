@@ -1,3 +1,8 @@
+/**
+ * @file test_files.c
+ * @brief Checks client catalog, peer requests, and transfer helpers.
+ */
+
 #include "file_protocol.h"
 #include "shared_index.h"
 #include "peer_server.h"
@@ -19,14 +24,14 @@ int main(void)
 {
     char encoded[FILE_NAME_HEX_CAP], decoded[FILE_NAME_CAP];
     const char *name = "bao cao +%.bin";
-    assert(file_hex_encode(name, encoded, sizeof(encoded)));
-    assert(file_name_decode(encoded, decoded));
+    assert(file_catalog_hex_encode(name, encoded, sizeof(encoded)));
+    assert(file_catalog_decode_name(encoded, decoded));
     assert(strcmp(name, decoded) == 0);
-    assert(!file_name_decode("2e2e", decoded));
-    assert(!file_name_decode("612f62", decoded));
-    assert(!file_name_decode("610062", decoded));
-    assert(!file_name_decode("61FF", decoded));
-    assert(!file_name_decode("1b", decoded));
+    assert(!file_catalog_decode_name("2e2e", decoded));
+    assert(!file_catalog_decode_name("612f62", decoded));
+    assert(!file_catalog_decode_name("610062", decoded));
+    assert(!file_catalog_decode_name("61FF", decoded));
+    assert(!file_catalog_decode_name("1b", decoded));
 
     char directory[] = "/tmp/p2p-files-XXXXXX";
     assert(mkdtemp(directory) != NULL);
@@ -54,25 +59,25 @@ int main(void)
     fd = shared_index_open(index, name, &generation);
     assert(fd >= 0);
     close(fd);
-    int listener = open_peer_listener(0);
+    int listener = peer_server_open_listener(0);
     assert(listener >= 0);
     struct sockaddr_in address;
     socklen_t address_size = sizeof(address);
     assert(getsockname(listener, (struct sockaddr *)&address, &address_size) == 0);
     PeerServer *server = peer_server_start(listener, index, 7);
     assert(server != NULL);
-    int peer = file_connect("127.0.0.1", ntohs(address.sin_port), NULL);
+    int peer = file_connect_ipv4("127.0.0.1", ntohs(address.sin_port), NULL);
     assert(peer >= 0);
     const char request[] = "GET 7 bao%20cao%20%2B%25.bin\r\n";
-    assert(send_all(peer, request, strlen(request)) == (ssize_t)strlen(request));
-    net_reader reader;
+    assert(net_send_all(peer, request, strlen(request)) == (ssize_t)strlen(request));
+    NetReader reader;
     net_reader_init(&reader, peer);
     char *response = NULL, body[4];
     size_t response_capacity = 0;
     size_t header_length;
-    assert(recv_line(&reader, &response, &response_capacity, &header_length) == NET_LINE_OK);
+    assert(net_read_line(&reader, &response, &response_capacity, &header_length) == NET_LINE_OK);
     assert(strcmp(response, "200") == 0);
-    assert(recv_line(&reader, &response, &response_capacity, &header_length) == NET_LINE_OK);
+    assert(net_read_line(&reader, &response, &response_capacity, &header_length) == NET_LINE_OK);
     assert(strcmp(response, "<end> 4") == 0);
     free(response);
     size_t received = 0;
@@ -116,7 +121,7 @@ int main(void)
     close(fd);
     assert(unlink(destination) == 0);
     assert(rmdir(downloads) == 0); /* No partial temporary download remains. */
-    peer = file_connect("127.0.0.1", ntohs(address.sin_port), NULL);
+    peer = file_connect_ipv4("127.0.0.1", ntohs(address.sin_port), NULL);
     assert(peer >= 0); /* Stop must also interrupt a stalled request. */
     peer_server_stop(server);
     close(peer);

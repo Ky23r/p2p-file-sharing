@@ -1,3 +1,8 @@
+/**
+ * @file file_protocol.c
+ * @brief Implements catalog encoding and cancellable IPv4 connections.
+ */
+
 #include "file_protocol.h"
 #include "net_io.h"
 
@@ -9,7 +14,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-bool file_hex_encode(const char *text, char *encoded, size_t capacity)
+bool file_catalog_hex_encode(const char *text, char *encoded, size_t capacity)
 {
     static const char digits[] = "0123456789abcdef";
     size_t length = strlen(text);
@@ -24,7 +29,12 @@ bool file_hex_encode(const char *text, char *encoded, size_t capacity)
     return true;
 }
 
-static int hex_digit(unsigned char byte)
+/**
+ * @brief Decodes one lowercase hex digit.
+ * @param byte ASCII byte to decode.
+ * @return Value from 0 to 15, or -1 for an invalid digit.
+ */
+static int decode_hex_digit(unsigned char byte)
 {
     if (byte >= '0' && byte <= '9')
         return byte - '0';
@@ -33,14 +43,14 @@ static int hex_digit(unsigned char byte)
     return -1;
 }
 
-bool file_hex_decode(const char *encoded, char *text, size_t capacity)
+bool file_catalog_hex_decode(const char *encoded, char *text, size_t capacity)
 {
     size_t length = strlen(encoded);
     if (length % 2 != 0 || capacity == 0 || length / 2 >= capacity)
         return false;
     for (size_t i = 0; i < length / 2; ++i) {
-        int high = hex_digit((unsigned char)encoded[2 * i]);
-        int low = hex_digit((unsigned char)encoded[2 * i + 1]);
+        int high = decode_hex_digit((unsigned char)encoded[2 * i]);
+        int low = decode_hex_digit((unsigned char)encoded[2 * i + 1]);
         if (high < 0 || low < 0 || (high == 0 && low == 0))
             return false;
         text[i] = (char)(high * 16 + low);
@@ -49,17 +59,17 @@ bool file_hex_decode(const char *encoded, char *text, size_t capacity)
     return true;
 }
 
-bool file_name_decode(const char *encoded, char name[FILE_NAME_CAP])
+bool file_catalog_decode_name(const char *encoded, char name[FILE_NAME_CAP])
 {
-    return file_hex_decode(encoded, name, FILE_NAME_CAP) && protocol_valid_filename(name);
+    return file_catalog_hex_decode(encoded, name, FILE_NAME_CAP) && protocol_valid_filename(name);
 }
 
-int file_connect(const char *ip, uint16_t port, ClientSignals *signals)
+int file_connect_ipv4(const char *ipv4, uint16_t port, ClientSignals *signals)
 {
     struct sockaddr_in address = {0};
     address.sin_family = AF_INET;
     address.sin_port = htons(port);
-    if (port == 0 || inet_pton(AF_INET, ip, &address.sin_addr) != 1) {
+    if (port == 0 || inet_pton(AF_INET, ipv4, &address.sin_addr) != 1) {
         errno = EINVAL;
         return -1;
     }
