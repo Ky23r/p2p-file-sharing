@@ -11,6 +11,23 @@ successful connection sends no greeting. Control traffic is plaintext.
 An endpoint in the server's directory consists of the client ID, the
 IPv4 address seen on its control connection, and the announced peer port.
 
+```mermaid
+sequenceDiagram
+    participant A as Uploader
+    participant S as Directory server
+    participant B as Downloader
+    A->>S: HELLO, REGISTER if needed, LOGIN
+    B->>S: HELLO, LOGIN
+    A->>S: SHARE filename
+    B->>S: SEARCH filename
+    S-->>B: 200 count and endpoint rows
+    B->>A: GET owner-id filename on a separate TCP socket
+    A-->>B: 200 and frames through the final frame
+```
+
+The diagram abbreviates requests and replies. The tables and the
+[example exchange](#example-exchange) give the exact wire syntax.
+
 ## Message format
 
 - Requests, status lines, search rows and frame headers end with CRLF

@@ -11,6 +11,23 @@ thành công. Dữ liệu control được gửi dưới dạng plaintext.
 Mỗi endpoint trong chỉ mục của server gồm ID client, địa chỉ IPv4 mà
 server thấy trên kết nối control và cổng peer mà client khai báo.
 
+```mermaid
+sequenceDiagram
+    participant A as Client chia sẻ file
+    participant S as Server
+    participant B as Client tải file
+    A->>S: HELLO, REGISTER nếu cần, LOGIN
+    B->>S: HELLO, LOGIN
+    A->>S: SHARE filename
+    B->>S: SEARCH filename
+    S-->>B: 200 count và các dòng endpoint
+    B->>A: GET owner-id filename qua kết nối TCP riêng
+    A-->>B: 200 và các frame đến frame cuối
+```
+
+Sơ đồ viết gọn các request và phản hồi. Các bảng và ví dụ cuối tài liệu
+ghi cú pháp chính xác trên TCP.
+
 ## Định dạng thông điệp
 
 - Request, mã phản hồi, dòng kết quả tìm kiếm và header của frame kết

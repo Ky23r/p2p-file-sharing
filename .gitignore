@@ -13,3 +13,5 @@ __pycache__/
 *.pyc
 *.core
 core
+/.demo/
+/dist/

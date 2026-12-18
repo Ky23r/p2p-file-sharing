@@ -1,0 +1,101 @@
+# Chạy và kiểm thử dự án
+
+[English](MANUAL.md)
+
+## Mở VM trong VMware
+
+Giải nén gói VM vào cùng một thư mục rồi mở `p2p-file-sharing.vmx` trong
+VMware Workstation. Nếu được hỏi, chọn **I copied it**. Khi khởi động,
+console Ubuntu 20.04 tự đăng nhập bằng user `p2p-file-sharing`. User này có
+mật khẩu console để trống và dùng được `sudo` mà không cần mật khẩu. Xem
+`VM_CREDENTIALS.txt` cạnh VMX. Tài khoản của ứng dụng được tạo trong client
+và dùng mật khẩu riêng.
+
+Source, dependency và binary đã build nằm trên đĩa VM. VM dùng mạng NAT và
+đã tắt firewall trong Ubuntu để chấm bài. Kiểm tra bằng `sudo ufw status verbose`.
+
+```sh
+cd ~/p2p-file-sharing
+make
+make test
+python3 tools/protocol_test.py selftest
+```
+
+`make test` chạy các test C, TCP, bộ giả lập phía tải file và test tích hợp
+client/server. Một số test chờ timeout nên có thể mất vài phút. Có một test
+server chỉ chạy dưới root để kiểm tra việc hạ quyền, nên lượt chạy bằng user
+thường sẽ bỏ qua test đó. `selftest` mở các tiến trình riêng trong thư mục tạm,
+kiểm tra giao thức control và xác minh transfer file rỗng và file nhị phân.
+Khi thành công, chương trình in `ALL SUBMISSION PROTOCOL CHECKS PASSED`.
+Cả hai lệnh dùng dữ liệu và cổng tạm.
+
+## Demo thủ công
+
+Chạy `bash scripts/demo.sh init` trong thư mục dự án, rồi dùng ba console.
+Trong VMware, chuyển giữa `tty1`, `tty2` và `tty3` bằng Ctrl+Alt+F1/F2/F3.
+Nếu VMware giữ tổ hợp phím, giữ Ctrl+Alt, nhấn rồi nhả Space, sau đó nhấn
+phím chức năng. Ở console phụ, nhập user `p2p-file-sharing` và nhấn Enter
+nếu ô mật khẩu xuất hiện.
+
+| Console | Lệnh trong `~/p2p-file-sharing` | Kết quả |
+| --- | --- | --- |
+| 1 | `bash scripts/demo.sh server` | `READY`, lắng nghe TCP cổng 9000 |
+| 2 | `bash scripts/demo.sh a` | Client A, ID 20, cổng peer 9001 |
+| 3 | `bash scripts/demo.sh b` | Client B, ID 10, cổng peer 9002 |
+
+Trong A, nhập `register demo` rồi nhập `DemoPass123!` khi được hỏi mật khẩu.
+Chỉ đăng ký một lần với mỗi database demo. Trong cả hai client, nhập
+`login demo` rồi dùng cùng mật khẩu. Cả hai phải hiện `Logged in`. Nhập
+các lệnh dưới đây trực tiếp vào client tương ứng.
+
+| Bước | Lệnh client | Kết quả |
+| --- | --- | --- |
+| 1 | A: `share .demo/source/hello.txt` | `Shared` |
+| 2 | B: `search hello.txt`, rồi `download 1` | `Found 1`, có dòng client 20, rồi `Downloaded hello.txt` |
+| 3 | B: `download 1` lần nữa | Giữ nguyên file đích đã có |
+| 4 | A: `share .demo/source/empty.bin`; B: `search empty.bin`, rồi `download 1` | Tải được file rỗng |
+| 5 | A: `share .demo/source/sample +%.bin`; B: `search sample +%.bin`, rồi `download 1` | Tải được file nhị phân |
+| 6 | A: `unshare hello.txt`; B: `search hello.txt` | `Unshared`, sau đó `Found 0` |
+| 7 | A: `logout`; B: `search empty.bin` | `Found 0`. Login lại ở A để đăng lại file còn trong danh mục |
+
+Đối chiếu file tải về bằng các lệnh shell sau.
+
+```sh
+cmp .demo/source/hello.txt .demo/b/downloads/hello.txt
+cmp .demo/source/empty.bin .demo/b/downloads/empty.bin
+cmp '.demo/source/sample +%.bin' '.demo/b/downloads/sample +%.bin'
+```
+
+Nhập `quit` ở client và dùng Ctrl+C để dừng server. Nếu chạy lại demo với
+cùng tên file, hãy chuyển file tải cũ sang thư mục khác.
+
+## Test qua TCP
+
+Giữ server demo đang chạy và client A đã login, đang chia sẻ `hello.txt`.
+
+```sh
+python3 tools/protocol_test.py server --host 127.0.0.1 --port 9000
+python3 tools/protocol_test.py peer --host 127.0.0.1 --port 9001 \
+  --id 20 --file hello.txt --expected .demo/source/hello.txt
+```
+
+Khi test từ máy host, dùng `ip -4 addr` trong Ubuntu để lấy IPv4 VM và
+thay cho `127.0.0.1`. Chạy script Python từ gói source trên host. Trên
+Windows, dùng `python` và có thể bỏ `--expected` nếu chưa có file nguồn.
+Test server tạo một tài khoản ứng dụng tên ngẫu nhiên trong database.
+Test peer kiểm tra các frame và in kích thước cùng SHA-256. Khi có
+`--expected`, test đối chiếu nội dung tải được với file nguồn.
+Dùng `--id 21 --expect-status 409` để thử sai ID hoặc
+`--id 20 --expect-status 404` sau khi A unshare.
+
+Server demo lắng nghe trên tất cả giao diện IPv4 trong guest. Với NAT,
+máy host VMware có thể kết nối vào VM. Nếu test từ máy khác trên LAN,
+dùng mạng Bridged có thể truy cập hoặc chuyển tiếp các cổng cần dùng.
+Server ghi nhận IPv4 nguồn của kết nối control. Client tải file cần kết nối
+được đến cổng peer của client chia sẻ. Mỗi client đang chạy cần file ID
+và cổng peer riêng. Xem tùy chọn bằng `./server --help` và `./client --help`.
+
+Nếu thầy viết test program riêng, xem [PROTOCOL.vi.md](PROTOCOL.vi.md).
+Giữ socket control của client chia sẻ mở sau SHARE, đọc đủ số dòng SEARCH
+đã báo, rồi mở socket riêng tới peer được chọn. Đọc payload nhị phân theo
+độ dài. `READY` xuất hiện trên console server. TCP không gửi lời chào.
