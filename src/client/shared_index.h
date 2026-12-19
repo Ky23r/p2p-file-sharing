@@ -49,15 +49,18 @@ void shared_index_destroy(SharedIndex *index);
  */
 int shared_index_add(SharedIndex *index, const char *path, SharedFile *entry);
 
+/** True for source errors that invalidate an advertisement, including a missing file. */
+bool shared_file_unavailable(int error);
+
 /**
- * @brief Makes a matching missing source pending again.
+ * @brief Rechecks the advertised source before making it pending again.
  * @param index Open catalog.
  * @param path Source path whose explicit retry failed.
  * @param[out] entry Copy of the suspended entry, for UNSHARE.
  * @return true when a matching active publication was suspended.
  * @note Retains the saved path so the user can share the file again.
  */
-bool shared_index_suspend_missing(SharedIndex *index, const char *path, SharedFile *entry);
+bool shared_index_suspend_unavailable(SharedIndex *index, const char *path, SharedFile *entry);
 
 /**
  * @brief Removes a basename from the catalog and persists the change.

@@ -447,34 +447,35 @@ int shared_index_add(SharedIndex *index, const char *path, SharedFile *entry)
     return result;
 }
 
-bool shared_index_suspend_missing(SharedIndex *index, const char *path, SharedFile *entry)
+bool shared_file_unavailable(int error)
 {
-    /* realpath(path) failed. Resolve the parent only, so that a typo in
-     * a different directory cannot withdraw a share with the same name. */
+    return error == ENOENT || error == ENOTDIR || error == ELOOP ||
+           error == EINVAL || error == EACCES || error == EPERM;
+}
+
+bool shared_index_suspend_unavailable(SharedIndex *index, const char *path, SharedFile *entry)
+{
     const char *slash = strrchr(path, '/');
     const char *name = slash == NULL ? path : slash + 1;
     if (!protocol_valid_filename(name))
         return false;
-    char *dir = slash == NULL ? strdup(".") : strndup(path, (size_t)(name - path));
-    if (dir == NULL)
-        return false;
-    char *parent = realpath(dir, NULL);
-    free(dir);
-    if (parent == NULL)
-        return false;
-    char canonical[FILE_PATH_CAP];
-    int n = snprintf(canonical, sizeof(canonical), "%s%s%s", parent, strcmp(parent, "/") ? "/" : "", name);
-    free(parent);
-    struct stat info;
-    if (n < 0 || (size_t)n >= sizeof(canonical) || lstat(canonical, &info) == 0 || errno != ENOENT)
-        return false;
 
-    /* Only the CLI adds or republishes a path. A GET may already have
-     * suspended it and queued its own report while we checked the disk. */
+    /* A typo in another directory says nothing about the advertised file.
+     * Probe its saved path outside the lock, even if the parent disappeared. */
     pthread_mutex_lock(&index->mutex);
     size_t pos = find_catalog_entry(index, name);
+    bool active = pos < index->count && index->entries[pos].announced;
+    if (active)
+        *entry = index->entries[pos];
+    pthread_mutex_unlock(&index->mutex);
+    if (!active || shared_file_probe(entry->path) == 0 || !shared_file_unavailable(errno))
+        return false;
+
+    /* A GET may have already invalidated this publication. */
+    pthread_mutex_lock(&index->mutex);
+    pos = find_catalog_entry(index, name);
     bool suspend = pos < index->count && index->entries[pos].announced &&
-                   strcmp(index->entries[pos].path, canonical) == 0;
+                   index->entries[pos].generation == entry->generation;
     if (suspend) {
         index->entries[pos].announced = false;
         *entry = index->entries[pos];

@@ -234,9 +234,10 @@ nối gửi request.
 
 Lệnh `unshare NAME` trên CLI xóa mục đã lưu trước. Client chỉ gửi
 `UNSHARE` qua TCP khi đang đăng nhập.
-Khi người dùng chạy lại `share PATH`, client cũng gửi `UNSHARE` nếu
-phân giải được thư mục cha và xác nhận đúng đường dẫn đang chia sẻ
-đã mất. Khi đó client giữ mục đã lưu ở trạng thái `pending` để khôi phục.
+Nếu chạy lại `share PATH` thất bại, client kiểm tra nguồn đã lưu cùng tên.
+Khi nguồn đó đã mất, không còn quyền đọc hoặc không còn là file thường,
+client gửi `UNSHARE` và giữ mục ở trạng thái `pending` để khôi phục.
+Nhập nhầm đường dẫn không làm gỡ nguồn vẫn đọc được.
 Trong cả hai trường hợp, client ngừng phục vụ yêu cầu tải mới. Nếu
 server từ chối gỡ, mục trên server có thể còn đến khi gỡ thành công,
 đăng xuất hoặc ngắt kết nối.

@@ -209,7 +209,8 @@ static enum request_result handle_share_failure(ClientSession *client, const cha
 {
     fprintf(stderr, "Cannot share file: %s.\n", path == NULL ? "missing path" : strerror(error));
     SharedFile missing;
-    if (path != NULL && error == ENOENT && shared_index_suspend_missing(client->index, path, &missing)) {
+    if (path != NULL && shared_file_unavailable(error) &&
+        shared_index_suspend_unavailable(client->index, path, &missing)) {
         if (withdraw_share(client, missing.name) == REQUEST_FAILED)
             return REQUEST_FAILED;
         fprintf(stderr, "Share %s is pending. Restore the file and share it again.\n", missing.name);

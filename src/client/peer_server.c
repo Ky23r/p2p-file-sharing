@@ -209,27 +209,6 @@ done:
 }
 
 /**
- * @brief Maps a source open error to a peer reply.
- * @param error Error from the catalog open.
- * @return STATUS_NOT_FOUND or STATUS_UNAVAILABLE.
- */
-static int source_error_status(int error)
-{
-    switch (error) {
-    case ENODATA: /* No active share. */
-    case ENOENT:
-    case ENOTDIR:
-    case ELOOP:
-    case EINVAL:
-    case EACCES:
-    case EPERM:
-        return STATUS_NOT_FOUND;
-    default:
-        return STATUS_UNAVAILABLE;
-    }
-}
-
-/**
  * @brief Processes one GET request on an accepted peer socket.
  * @param fd Socket owned by the upload worker.
  * @param server Peer server with the catalog and expected owner ID.
@@ -261,10 +240,11 @@ static void serve_get_request(int fd, PeerServer *server)
     uint64_t generation;
     int source_fd = shared_index_open(server->index, name, &generation);
     if (source_fd < 0) {
-        int status = source_error_status(errno);
-        if (status == STATUS_NOT_FOUND && errno != ENODATA)
+        int error = errno;
+        bool unavailable = shared_file_unavailable(error);
+        if (unavailable)
             shared_index_invalidate(server->index, name, generation);
-        (void)net_send_status(fd, status);
+        (void)net_send_status(fd, unavailable || error == ENODATA ? STATUS_NOT_FOUND : STATUS_UNAVAILABLE);
         return;
     }
     int watch_fd = watch_source_file(source_fd);

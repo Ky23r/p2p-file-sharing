@@ -233,9 +233,10 @@ shares.
 | `200` | The client is logged in but this connection does not share the filename. There is nothing to remove from this connection. Other clients' listings stay available. |
 
 The CLI command `unshare NAME` removes the saved entry first. The client
-sends `UNSHARE` over TCP only while logged in. A retry
-of `share PATH` can also trigger `UNSHARE` if the client can resolve the
-parent directory and confirm that the exact advertised path is missing.
+sends `UNSHARE` over TCP only while logged in. If a retry of `share PATH`
+fails, the client rechecks the saved source with the same basename. It
+sends `UNSHARE` if that source is missing, unreadable or no longer a
+regular file. A typo does not withdraw a readable source.
 In that case the client keeps the saved entry as `pending` for recovery.
 In both cases it stops serving new requests. If the server rejects the
 withdrawal, its listing may remain until a successful withdrawal, logout
