@@ -152,8 +152,10 @@ này.
 
 Cùng một tài khoản có thể đăng nhập trên nhiều kết nối nếu mỗi kết
 nối dùng một ID khác nhau. Sau khi nhận `200`, client gửi lại `SHARE`
-cho từng file đã lưu còn đọc được. Danh sách chia sẻ của phiên trên
-server ban đầu rỗng.
+cho từng file đã lưu còn đọc được. Nếu danh mục trên đĩa khác bản đang
+mở, đăng nhập vẫn thành công nhưng client bỏ qua bước tự chia sẻ lại và
+đề nghị người dùng khởi động lại client. Danh sách chia sẻ của phiên
+trên server ban đầu rỗng.
 
 ### LOGOUT — Đăng xuất
 

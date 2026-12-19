@@ -153,8 +153,10 @@ requirement.
 
 Several connections can use the same account as long as their active
 IDs differ. After receiving `200`, the client sends `SHARE` again for
-each readable file in its saved catalog. The server starts the session
-with an empty share list.
+each readable file in its saved catalog. If the catalog on disk no longer
+matches the open copy, login still succeeds, but the client skips automatic
+publication and asks the user to restart. The server starts the session with
+an empty share list.
 
 ### LOGOUT — Sign out
 

@@ -32,6 +32,9 @@ typedef struct SharedIndex SharedIndex;
  */
 SharedIndex *shared_index_load(const char *path);
 
+/** Verify that the path and saved records still match the open catalog. */
+bool shared_index_current(SharedIndex *index);
+
 /**
  * @brief Releases the catalog and its file lock.
  * @param index Catalog to release, or NULL.

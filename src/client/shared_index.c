@@ -155,6 +155,41 @@ static int check_catalog_record(int fd, off_t offset, const char *expected, size
     return memcmp(expected, actual, length) == 0 ? 0 : ESTALE;
 }
 
+/* With the writer lock held, compare every saved record. A save also
+ * copies the selected entries and any staged addition to the new file. */
+static int verify_catalog_records(SharedIndex *index, FILE *file, size_t count, size_t skip)
+{
+    off_t offset = 0;
+    for (size_t i = 0; i < count; ++i) {
+        char name[FILE_NAME_HEX_CAP], path[FILE_PATH_CAP * 2], line[CATALOG_LINE_CAP];
+        file_catalog_hex_encode(index->entries[i].name, name, sizeof(name));
+        file_catalog_hex_encode(index->entries[i].path, path, sizeof(path));
+        int length = snprintf(line, sizeof(line), "%s\t%s\n", name, path);
+        if (length < 0 || (size_t)length >= sizeof(line))
+            return EOVERFLOW;
+        if (i < index->count) {
+            int error = check_catalog_record(index->catalog_fd, offset, line, (size_t)length);
+            if (error != 0)
+                return error;
+            offset += length;
+        }
+        if (file != NULL && i != skip && fwrite(line, 1, (size_t)length, file) != (size_t)length)
+            return errno == 0 ? EIO : errno;
+    }
+    return 0;
+}
+
+bool shared_index_current(SharedIndex *index)
+{
+    struct stat current;
+    pthread_mutex_lock(&index->writer);
+    bool matches = lstat(index->path, &current) == 0 &&
+                   catalog_metadata_matches(&index->catalog, &current) &&
+                   verify_catalog_records(index, NULL, index->count, SIZE_MAX) == 0;
+    pthread_mutex_unlock(&index->writer);
+    return matches;
+}
+
 /**
  * @brief Writes and atomically replaces the catalog under the writer lock.
  * @param index Open catalog.
@@ -181,25 +216,12 @@ static int save_catalog(SharedIndex *index, size_t count, size_t skip)
         if (fd >= 0)
             close(fd);
     } else {
-        off_t offset = 0;
-        for (size_t i = 0; i < count && error == 0; ++i) {
-            char name[FILE_NAME_HEX_CAP], path[FILE_PATH_CAP * 2], line[CATALOG_LINE_CAP];
-            file_catalog_hex_encode(index->entries[i].name, name, sizeof(name));
-            file_catalog_hex_encode(index->entries[i].path, path, sizeof(path));
-            int length = snprintf(line, sizeof(line), "%s\t%s\n", name, path);
-            if (length < 0 || (size_t)length >= sizeof(line)) {
-                error = EOVERFLOW;
-                break;
-            }
-            if (i < index->count) {
-                error = check_catalog_record(index->catalog_fd, offset, line, (size_t)length);
-                offset += length;
-            }
-            if (error == 0 && i != skip && fwrite(line, 1, (size_t)length, file) != (size_t)length)
-                error = errno == 0 ? EIO : errno;
-        }
+        error = verify_catalog_records(index, file, count, skip);
         struct stat replacement, current;
-        if (error == 0 && (fflush(file) != 0 || fsync(fd) != 0 || fstat(fd, &replacement) != 0))
+        /* Lock the new inode before rename. The duplicate below retains the
+         * lock even if the sidecar lock file is removed while running. */
+        if (error == 0 && (flock(fd, LOCK_EX | LOCK_NB) != 0 || fflush(file) != 0 ||
+                           fsync(fd) != 0 || fstat(fd, &replacement) != 0))
             error = errno;
         int next_fd = -1;
         if (error == 0) {
@@ -261,7 +283,7 @@ static int load_catalog(SharedIndex *index)
     if (fd < 0)
         return -1;
     struct stat info;
-    if (fstat(fd, &info) != 0) {
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0 || fstat(fd, &info) != 0) {
         int error = errno;
         close(fd);
         errno = error;

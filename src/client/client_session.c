@@ -253,6 +253,10 @@ static enum request_result publish_share(ClientSession *client, const SharedFile
 /** @brief Advertises saved, readable files after login. */
 static enum request_result republish_shares(ClientSession *client)
 {
+    if (!shared_index_current(client->index)) {
+        fputs("Cannot verify the saved catalog. Restart the client before sharing again.\n", stderr);
+        return REQUEST_OK;  /* LOGIN succeeded, but stale entries must stay pending. */
+    }
     SharedFile entry;
     for (size_t i = 0; shared_index_get(client->index, i, &entry); ++i)
         if (client->failed || publish_share(client, &entry) == REQUEST_FAILED)
