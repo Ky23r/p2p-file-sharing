@@ -44,9 +44,10 @@ nếu ô mật khẩu xuất hiện.
 | 3 | `bash scripts/demo.sh b` | Client B, ID 10, cổng peer 9002 |
 
 Trong A, nhập `register demo` rồi nhập `DemoPass123!` khi được hỏi mật khẩu.
-Chỉ đăng ký một lần với mỗi database demo. Trong cả hai client, nhập
-`login demo` rồi dùng cùng mật khẩu. Cả hai phải hiện `Logged in`. Nhập
-các lệnh dưới đây trực tiếp vào client tương ứng.
+Chỉ đăng ký một lần với mỗi database demo. Nếu chạy lại demo, chuyển các
+file tải cũ ra khỏi `.demo/b/downloads` trước khi thử tải file. Trong cả hai
+client, nhập `login demo` rồi dùng cùng mật khẩu. Đợi `Logged in` và dấu nhắc
+`p2p>` hiện lại. Nhập các lệnh dưới đây trực tiếp vào client tương ứng.
 
 | Bước | Lệnh client | Kết quả |
 | --- | --- | --- |
@@ -56,7 +57,8 @@ các lệnh dưới đây trực tiếp vào client tương ứng.
 | 4 | A: `share .demo/source/empty.bin`; B: `search empty.bin`, rồi `download 1` | Tải được file rỗng |
 | 5 | A: `share .demo/source/sample +%.bin`; B: `search sample +%.bin`, rồi `download 1` | Tải được file nhị phân |
 | 6 | A: `unshare hello.txt`; B: `search hello.txt` | `Unshared`, sau đó `Found 0` |
-| 7 | A: `logout`; B: `search empty.bin` | `Found 0`. Login lại ở A để đăng lại file còn trong danh mục |
+| 7 | A: `logout`; B: `search empty.bin` | `Found 0` |
+| 8 | A: `login demo`, đợi `Shared` và dấu nhắc `p2p>`; B: `search empty.bin` | `Found 1` sau khi A chia sẻ lại file đã lưu |
 
 Nếu chạy thêm [test qua TCP](#test-qua-tcp), hãy thử `GET` thành công và
 thử sai ID sau bước 1, trước bước 6. Thử mã `404` ngay sau bước 6, khi A
@@ -71,7 +73,6 @@ cmp '.demo/source/sample +%.bin' '.demo/b/downloads/sample +%.bin'
 ```
 
 Sau khi kiểm tra xong, nhập `quit` ở client và dùng Ctrl+C để dừng server.
-Nếu chạy lại demo với cùng tên file, hãy chuyển file tải cũ sang thư mục khác.
 
 ### Kiểm tra sinh ID tự động
 
@@ -91,11 +92,12 @@ rồi kiểm tra lượt thứ ba dùng lại ID của lượt đầu.
 
 ## Test qua TCP
 
-Giữ server demo và client A đang chạy. Chạy ba lệnh đầu sau khi A chia sẻ
-`hello.txt`. Sau khi A chạy `unshare hello.txt`, chạy lệnh cuối trước khi
-đăng xuất A.
+Giữ server demo và client A đang chạy. Với mỗi hệ điều hành, chạy khối lệnh
+đầu khi `hello.txt` đang được chia sẻ và khối sau khi A hủy chia sẻ file.
 
 ### Từ Ubuntu trong VM
+
+Chạy khối này sau khi A chia sẻ `hello.txt` và hiện `Shared`.
 
 ```sh
 python3 tools/protocol_test.py server --host 127.0.0.1 --port 9000
@@ -103,6 +105,12 @@ python3 tools/protocol_test.py peer --host 127.0.0.1 --port 9001 \
   --id 20 --file hello.txt --expected .demo/source/hello.txt
 python3 tools/protocol_test.py peer --host 127.0.0.1 --port 9001 \
   --id 21 --file hello.txt --expect-status 409
+```
+
+Trong A, chạy `unshare hello.txt` và đợi `Unshared`. Giữ A đăng nhập rồi
+chạy khối này.
+
+```sh
 python3 tools/protocol_test.py peer --host 127.0.0.1 --port 9001 \
   --id 20 --file hello.txt --expect-status 404
 ```
@@ -128,10 +136,9 @@ read -r -p 'IPv4 của VM: ' vm_ip
 SERVER_IP="$vm_ip" bash scripts/demo.sh a
 ```
 
-Trên Windows, mở PowerShell trong thư mục source đã giải nén. Khi server
-và A đang chạy, kiểm tra cả hai cổng đều hiện `TcpTestSucceeded : True`.
-Chạy các lệnh Python theo cùng thứ tự như trong Ubuntu. Chỉ thử mã `404`
-sau khi A hủy chia sẻ `hello.txt`.
+Trên Windows, mở PowerShell trong thư mục source đã giải nén. Chạy khối
+này khi server và A đang chạy, và `hello.txt` đang được chia sẻ. Cả hai cổng
+phải hiện `TcpTestSucceeded : True`.
 
 ```powershell
 $vmIp = Read-Host 'IPv4 cua VM'
@@ -140,6 +147,12 @@ Test-NetConnection -ComputerName $vmIp -Port 9001
 python tools/protocol_test.py server --host $vmIp --port 9000
 python tools/protocol_test.py peer --host $vmIp --port 9001 --id 20 --file hello.txt
 python tools/protocol_test.py peer --host $vmIp --port 9001 --id 21 --file hello.txt --expect-status 409
+```
+
+Trong A, chạy `unshare hello.txt` và đợi `Unshared`. Giữ A đăng nhập rồi
+chạy khối này trong cùng cửa sổ PowerShell.
+
+```powershell
 python tools/protocol_test.py peer --host $vmIp --port 9001 --id 20 --file hello.txt --expect-status 404
 ```
 

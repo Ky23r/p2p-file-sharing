@@ -45,9 +45,11 @@ enter username `p2p-file-sharing` and press Enter if asked for a password.
 | 3 | `bash scripts/demo.sh b` | Client B, ID 10, peer port 9002 |
 
 In A, run `register demo`, then enter `DemoPass123!` at the password prompt.
-Register once per demo database. In both clients, run `login demo` and enter
-the same password. Each must print `Logged in`. Type the following commands
-inside the indicated client.
+Register once per demo database. If you are repeating the demo, move the old
+files out of `.demo/b/downloads` before starting the download steps. In both
+clients, run `login demo` and enter the same password. Wait for `Logged in`
+and for the `p2p>` prompt to return. Type the following commands inside the
+indicated client.
 
 | Step | Client command | Expected |
 | --- | --- | --- |
@@ -57,7 +59,8 @@ inside the indicated client.
 | 4 | A: `share .demo/source/empty.bin`; B: `search empty.bin`, then `download 1` | Empty file is downloaded |
 | 5 | A: `share .demo/source/sample +%.bin`; B: `search sample +%.bin`, then `download 1` | Binary file is downloaded |
 | 6 | A: `unshare hello.txt`; B: `search hello.txt` | `Unshared`, then `Found 0` |
-| 7 | A: `logout`; B: `search empty.bin` | `Found 0`. Log A in again to republish the saved share |
+| 7 | A: `logout`; B: `search empty.bin` | `Found 0` |
+| 8 | A: `login demo`; wait for `Shared` and the `p2p>` prompt; B: `search empty.bin` | `Found 1` after A republishes the saved share |
 
 If you also run the [TCP tests](#test-over-tcp), run the successful `GET`
 and the wrong-ID check after step 1 and before step 6. Run the `404` check
@@ -72,8 +75,7 @@ cmp '.demo/source/sample +%.bin' '.demo/b/downloads/sample +%.bin'
 ```
 
 Use `quit` to exit the clients and Ctrl+C to stop the server when the checks
-are complete. Keep old downloads in another directory if repeating the demo
-with the same filenames.
+are complete.
 
 ### Verify automatic client IDs
 
@@ -93,11 +95,12 @@ Compare those IDs and check that the third launch reuses the first ID.
 
 ## Test over TCP
 
-Leave the demo server and A running. Run the first three commands after
-A shares `hello.txt`. After A runs `unshare hello.txt`, run the last command
-before logging A out.
+Leave the demo server and A running. Each platform has one block to run
+while `hello.txt` is shared and a second block to run after A unshares it.
 
 ### From the Ubuntu VM
+
+Run this block after A shares `hello.txt` and prints `Shared`.
 
 ```sh
 python3 tools/protocol_test.py server --host 127.0.0.1 --port 9000
@@ -105,6 +108,12 @@ python3 tools/protocol_test.py peer --host 127.0.0.1 --port 9001 \
   --id 20 --file hello.txt --expected .demo/source/hello.txt
 python3 tools/protocol_test.py peer --host 127.0.0.1 --port 9001 \
   --id 21 --file hello.txt --expect-status 409
+```
+
+In A, run `unshare hello.txt` and wait for `Unshared`. With A still logged in,
+run this block.
+
+```sh
 python3 tools/protocol_test.py peer --host 127.0.0.1 --port 9001 \
   --id 20 --file hello.txt --expect-status 404
 ```
@@ -131,9 +140,8 @@ SERVER_IP="$vm_ip" bash scripts/demo.sh a
 ```
 
 On Windows, open PowerShell in the extracted source directory. With the
-server and A running, check that both ports show `TcpTestSucceeded : True`.
-Run the Python probes in the same order as for Ubuntu. The `404` check goes
-after A unshares `hello.txt`.
+server and A running and `hello.txt` shared, run this block. Both ports should
+show `TcpTestSucceeded : True`.
 
 ```powershell
 $vmIp = Read-Host 'VM IPv4 address'
@@ -142,6 +150,12 @@ Test-NetConnection -ComputerName $vmIp -Port 9001
 python tools/protocol_test.py server --host $vmIp --port 9000
 python tools/protocol_test.py peer --host $vmIp --port 9001 --id 20 --file hello.txt
 python tools/protocol_test.py peer --host $vmIp --port 9001 --id 21 --file hello.txt --expect-status 409
+```
+
+In A, run `unshare hello.txt` and wait for `Unshared`. With A still logged in,
+run this block in the same PowerShell window.
+
+```powershell
 python tools/protocol_test.py peer --host $vmIp --port 9001 --id 20 --file hello.txt --expect-status 404
 ```
 
