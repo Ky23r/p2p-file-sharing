@@ -195,6 +195,9 @@ int auth_init(AuthStore *store, const char *path)
         errno = error;
         return -1;
     }
+    store->path = strdup(path);
+    if (store->path == NULL)
+        goto fail;
     store->fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
     if (store->fd < 0)
         goto fail;
@@ -231,7 +234,21 @@ void auth_destroy(AuthStore *store)
     }
     if (store->fd >= 0)
         close(store->fd);
+    free(store->path);
     pthread_mutex_destroy(&store->mutex);
+}
+
+/* Called under the store mutex. If the configured path changes, stop
+ * serving cached accounts until the store is reopened. */
+static bool account_store_current(AuthStore *store)
+{
+    if (!store->healthy)
+        return false;
+    struct stat opened, current;
+    if (fstat(store->fd, &opened) != 0 || lstat(store->path, &current) != 0 ||
+        opened.st_nlink != 1 || opened.st_dev != current.st_dev || opened.st_ino != current.st_ino)
+        store->healthy = false;
+    return store->healthy;
 }
 
 /**
@@ -252,7 +269,7 @@ static int persist_account(AuthStore *store, const AccountRecord *entry)
     if (start < 0)
         return -1;
     if (dprintf(store->fd, "%s:%d:%s:%s\n", entry->username,
-                HASH_ITERATIONS, salt, hash) >= 0 && fsync(store->fd) == 0)
+                HASH_ITERATIONS, salt, hash) >= 0 && fsync(store->fd) == 0 && account_store_current(store))
         return 0;
     if (ftruncate(store->fd, start) != 0 || fsync(store->fd) != 0)
         store->healthy = false;
@@ -265,7 +282,7 @@ enum auth_result auth_register(AuthStore *store, const char *username, const cha
         return AUTH_INVALID;
     pthread_mutex_lock(&store->mutex);
     bool exists = find_account(store, username) != NULL;
-    bool healthy = store->healthy;
+    bool healthy = account_store_current(store);
     pthread_mutex_unlock(&store->mutex);
     if (!healthy)
         return AUTH_ERROR;
@@ -283,7 +300,7 @@ enum auth_result auth_register(AuthStore *store, const char *username, const cha
     }
     enum auth_result result;
     pthread_mutex_lock(&store->mutex);
-    if (!store->healthy)
+    if (!account_store_current(store))
         result = AUTH_ERROR;
     else if (find_account(store, username) != NULL)
         result = AUTH_USER_EXISTS;
@@ -312,7 +329,7 @@ enum auth_result auth_login(AuthStore *store, const char *username, const char *
     pthread_mutex_lock(&store->mutex);
     AccountRecord *entry = find_account(store, username);
     bool exists = entry != NULL;
-    bool healthy = store->healthy;
+    bool healthy = account_store_current(store);
     if (exists) {
         memcpy(salt, entry->salt, sizeof(salt));
         memcpy(expected, entry->hash, sizeof(expected));

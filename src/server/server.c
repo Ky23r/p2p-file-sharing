@@ -565,12 +565,13 @@ int main(int argc, char **argv)
         auth_destroy(&server.auth);
         return 1;
     }
-    service_log_write(&server.log, "START bind=%s port=%u", ip, port);
     int listener = open_listener(&address);
     int result = -1;
-    if (listener < 0)
+    if (listener < 0) {
+        service_log_write(&server.log, "START_FAILED bind=%s port=%u errno=%d", ip, port, errno);
         perror("listen");
-    else {
+    } else {
+        service_log_write(&server.log, "START bind=%s port=%u", ip, port);
         printf("Listening on %s:%u\n", ip, port);
         result = run_server(listener, &server);
         if (result != 0)
@@ -578,7 +579,8 @@ int main(int argc, char **argv)
         close(listener);
     }
     session_shutdown(&server.sessions);
-    service_log_write(&server.log, "STOP");
+    if (listener >= 0)
+        service_log_write(&server.log, "STOP");
     service_log_destroy(&server.log);
     session_manager_destroy(&server.sessions);
     auth_destroy(&server.auth);

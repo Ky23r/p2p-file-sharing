@@ -13,6 +13,7 @@ typedef struct AccountRecord AccountRecord;
 typedef struct {
     pthread_mutex_t mutex;
     AccountRecord *accounts;
+    char *path;
     int fd;
     bool healthy;
 } AuthStore;

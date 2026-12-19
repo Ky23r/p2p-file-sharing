@@ -8,10 +8,14 @@
 
 #include <pthread.h>
 #include <stdbool.h>
+#include <sys/types.h>
 
 typedef struct {
     pthread_mutex_t mutex;
     int fd;
+    char *path;
+    dev_t device;
+    ino_t inode;
     bool partial_line;
     bool write_failed;
 } ServiceLog;
