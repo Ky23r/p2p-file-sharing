@@ -6,10 +6,11 @@
 
 Giải nén gói VM vào cùng một thư mục rồi mở `p2p-file-sharing.vmx` trong
 VMware Workstation. Nếu được hỏi, chọn **I copied it**. Khi khởi động,
-console Ubuntu 20.04 tự đăng nhập bằng user `p2p-file-sharing`. User này có
-mật khẩu console để trống và dùng được `sudo` mà không cần mật khẩu. Xem
-`VM_CREDENTIALS.txt` cạnh VMX. Tài khoản của ứng dụng được tạo trong client
-và dùng mật khẩu riêng.
+Ubuntu 20.04 Desktop tự đăng nhập bằng user `p2p-file-sharing`. Nhấn
+Ctrl+Alt+T trong Ubuntu để mở Terminal, hoặc tìm **Terminal** trong
+**Activities**. Có thể mở **Files** từ thanh ứng dụng để xem thư mục dự án.
+User Ubuntu dùng được `sudo` mà không cần mật khẩu. Xem `VM_CREDENTIALS.txt`
+cạnh VMX. Tài khoản của ứng dụng được tạo trong client và dùng mật khẩu riêng.
 
 Source, dependency và binary đã build nằm trên đĩa VM. VM dùng mạng NAT và
 đã tắt firewall trong Ubuntu để chấm bài. Kiểm tra bằng `sudo ufw status verbose`.
@@ -31,17 +32,20 @@ Cả hai lệnh dùng dữ liệu và cổng tạm.
 
 ## Demo thủ công
 
-Chạy `bash scripts/demo.sh init` trong thư mục dự án, rồi dùng ba console.
-Trong VMware, chuyển giữa `tty1`, `tty2` và `tty3` bằng Ctrl+Alt+F1/F2/F3.
-Nếu VMware giữ tổ hợp phím, giữ Ctrl+Alt, nhấn rồi nhả Space, sau đó nhấn
-phím chức năng. Ở console phụ, nhập user `p2p-file-sharing` và nhấn Enter
-nếu ô mật khẩu xuất hiện.
+Trong Terminal, chạy `cd ~/p2p-file-sharing` và `bash scripts/demo.sh init`.
+Nhấn Ctrl+Shift+T hai lần để mở thêm hai tab. Chạy `cd ~/p2p-file-sharing`
+trong mỗi tab, rồi khởi động server và các client theo bảng dưới đây.
 
-| Console | Lệnh trong `~/p2p-file-sharing` | Kết quả |
+| Tab Terminal | Lệnh trong `~/p2p-file-sharing` | Kết quả |
 | --- | --- | --- |
 | 1 | `bash scripts/demo.sh server` | `READY`, lắng nghe TCP cổng 9000 |
 | 2 | `bash scripts/demo.sh a` | Client A, ID 20, cổng peer 9001 |
 | 3 | `bash scripts/demo.sh b` | Client B, ID 10, cổng peer 9002 |
+
+Nếu dùng bản VM chỉ có console, chạy các lệnh tương tự trong ba console ảo.
+Dùng Ctrl+Alt+F1/F2/F3 để chuyển giữa `tty1`, `tty2` và `tty3`. Nếu VMware
+giữ tổ hợp phím, giữ Ctrl+Alt, nhấn rồi nhả Space, sau đó nhấn phím chức
+năng. Khi được hỏi, đăng nhập bằng user `p2p-file-sharing` và để trống mật khẩu.
 
 Trong A, nhập `register demo` rồi nhập `DemoPass123!` khi được hỏi mật khẩu.
 Chỉ đăng ký một lần với mỗi database demo. Nếu chạy lại demo, chuyển các
@@ -64,7 +68,7 @@ Nếu chạy thêm [test qua TCP](#test-qua-tcp), hãy thử `GET` thành công 
 thử sai ID sau bước 1, trước bước 6. Thử mã `404` ngay sau bước 6, khi A
 vẫn đang đăng nhập.
 
-Đối chiếu file tải về bằng các lệnh shell sau.
+Mở một tab Terminal khác trong thư mục dự án để đối chiếu file tải về.
 
 ```sh
 cmp .demo/source/hello.txt .demo/b/downloads/hello.txt
@@ -76,7 +80,7 @@ Sau khi kiểm tra xong, nhập `quit` ở client và dùng Ctrl+C để dừng 
 
 ### Kiểm tra sinh ID tự động
 
-Giữ server demo đang chạy và mở thêm một shell Ubuntu trong thư mục dự án.
+Giữ server demo đang chạy và mở thêm một tab Terminal trong thư mục dự án.
 Chạy lần lượt các lệnh dưới đây. Ghi lại ID client hiện lúc khởi động và
 nhập `quit` sau mỗi lượt chạy.
 

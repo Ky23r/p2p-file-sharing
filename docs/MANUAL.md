@@ -6,10 +6,12 @@
 
 Extract the VM archive in one directory and open `p2p-file-sharing.vmx` in
 VMware Workstation. Choose **I copied it** if prompted. Start the VM. The
-Ubuntu 20.04 console signs in as `p2p-file-sharing` automatically. This user
-has an empty console password and can run `sudo` without a password. See
-`VM_CREDENTIALS.txt` beside the VMX. Application accounts are created in the
-client and have their own passwords.
+Ubuntu 20.04 desktop signs in as `p2p-file-sharing` automatically. Press
+Ctrl+Alt+T inside Ubuntu to open Terminal, or find **Terminal** in
+**Activities**. You can open **Files** from the dock to browse the project.
+The Ubuntu user can run `sudo` without a password. See `VM_CREDENTIALS.txt`
+beside the VMX. Application accounts are created in the client and have
+their own passwords.
 
 The project is installed on the VM disk with its dependencies and binaries.
 The VM uses NAT. Its guest firewall is disabled for grading. Show its status
@@ -32,17 +34,21 @@ temporary data and ports.
 
 ## Manual demo
 
-Run `bash scripts/demo.sh init` in the project directory, then use three
-consoles. In VMware you can switch between `tty1`, `tty2` and `tty3` with
-Ctrl+Alt+F1/F2/F3. If VMware intercepts the combination, press and release
-Space while holding Ctrl+Alt, then press the function key. On extra consoles,
-enter username `p2p-file-sharing` and press Enter if asked for a password.
+In Terminal, run `cd ~/p2p-file-sharing` and `bash scripts/demo.sh init`.
+Press Ctrl+Shift+T twice to open two more tabs. Run `cd ~/p2p-file-sharing`
+in each tab, then start the server and clients as shown below.
 
-| Console | Command from `~/p2p-file-sharing` | Expected |
+| Terminal tab | Command from `~/p2p-file-sharing` | Expected |
 | --- | --- | --- |
 | 1 | `bash scripts/demo.sh server` | `READY` on TCP port 9000 |
 | 2 | `bash scripts/demo.sh a` | Client A, ID 20, peer port 9001 |
 | 3 | `bash scripts/demo.sh b` | Client B, ID 10, peer port 9002 |
+
+If you are using a console-only copy of the VM, run the same commands in
+three virtual consoles. Use Ctrl+Alt+F1/F2/F3 to switch between `tty1`, `tty2`
+and `tty3`. If VMware intercepts the shortcut, press and release Space
+while holding Ctrl+Alt, then press the function key. Sign in as
+`p2p-file-sharing` with an empty password when prompted.
 
 In A, run `register demo`, then enter `DemoPass123!` at the password prompt.
 Register once per demo database. If you are repeating the demo, move the old
@@ -66,7 +72,7 @@ If you also run the [TCP tests](#test-over-tcp), run the successful `GET`
 and the wrong-ID check after step 1 and before step 6. Run the `404` check
 immediately after step 6, with A still logged in.
 
-Compare the downloaded bytes from a shell.
+Compare the downloaded bytes from a spare Terminal tab in the project directory.
 
 ```sh
 cmp .demo/source/hello.txt .demo/b/downloads/hello.txt
@@ -79,7 +85,7 @@ are complete.
 
 ### Verify automatic client IDs
 
-With the demo server running, open another Ubuntu shell in the project
+With the demo server running, open another Terminal tab in the project
 directory. Run the commands below in order. Record the client ID printed
 at startup and enter `quit` after each launch.
 
