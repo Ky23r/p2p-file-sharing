@@ -186,20 +186,48 @@ static int load_account_records(AuthStore *store)
     return -1;
 }
 
-/** @brief Stops using the cached store if its pathname or contents changed. */
+/** @brief Fingerprints the exact bytes read from the accounts file. */
+static bool account_digest(int fd, off_t size, unsigned char digest[ACCOUNT_FILE_DIGEST_SIZE])
+{
+    EVP_MD_CTX *context = EVP_MD_CTX_new();
+    if (context == NULL)
+        return false;
+    bool ok = EVP_DigestInit_ex(context, EVP_sha256(), NULL) == 1;
+    unsigned char buffer[4096];
+    for (off_t offset = 0; ok && offset < size;) {
+        off_t left = size - offset;
+        size_t length = left < (off_t)sizeof(buffer) ? (size_t)left : sizeof(buffer);
+        ssize_t read_size = pread(fd, buffer, length, offset);
+        if (read_size < 0 && errno == EINTR)
+            continue;
+        ok = read_size > 0 && EVP_DigestUpdate(context, buffer, (size_t)read_size) == 1;
+        if (ok)
+            offset += read_size;
+    }
+    unsigned int length = 0;
+    ok = ok && EVP_DigestFinal_ex(context, digest, &length) == 1 && length == ACCOUNT_FILE_DIGEST_SIZE;
+    EVP_MD_CTX_free(context);
+    OPENSSL_cleanse(buffer, sizeof(buffer));
+    return ok;
+}
+
+static bool account_path_matches(const char *path, const struct stat *saved)
+{
+    struct stat current;
+    return lstat(path, &current) == 0 && current.st_dev == saved->st_dev &&
+           current.st_ino == saved->st_ino && current.st_nlink == 1 && current.st_size == saved->st_size &&
+           current.st_mtim.tv_sec == saved->st_mtim.tv_sec && current.st_mtim.tv_nsec == saved->st_mtim.tv_nsec &&
+           current.st_ctim.tv_sec == saved->st_ctim.tv_sec && current.st_ctim.tv_nsec == saved->st_ctim.tv_nsec;
+}
+
+/** @brief Stops using cached records if the pathname or contents changed. */
 static bool account_store_current(AuthStore *store)
 {
-    if (!store->healthy)
-        return false;
-    struct stat current;
-    const struct stat *saved = &store->file;
-    store->healthy = lstat(store->path, &current) == 0 &&
-                     current.st_dev == saved->st_dev && current.st_ino == saved->st_ino &&
-                     current.st_nlink == 1 && current.st_size == saved->st_size &&
-                     current.st_mtim.tv_sec == saved->st_mtim.tv_sec &&
-                     current.st_mtim.tv_nsec == saved->st_mtim.tv_nsec &&
-                     current.st_ctim.tv_sec == saved->st_ctim.tv_sec &&
-                     current.st_ctim.tv_nsec == saved->st_ctim.tv_nsec;
+    unsigned char current[ACCOUNT_FILE_DIGEST_SIZE];
+    store->healthy = store->healthy && account_path_matches(store->path, &store->file) &&
+                     account_digest(store->fd, store->file.st_size, current) &&
+                     memcmp(current, store->file_digest, sizeof(current)) == 0 &&
+                     account_path_matches(store->path, &store->file);
     return store->healthy;
 }
 
@@ -225,7 +253,13 @@ int auth_init(AuthStore *store, const char *path)
     }
     if (flock(store->fd, LOCK_EX | LOCK_NB) != 0 || fchmod(store->fd, 0600) != 0)
         goto fail;
-    if (fstat(store->fd, &store->file) != 0 || load_account_records(store) != 0)
+    if (fstat(store->fd, &store->file) != 0)
+        goto fail;
+    if (!account_digest(store->fd, store->file.st_size, store->file_digest)) {
+        errno = EIO;
+        goto fail;
+    }
+    if (load_account_records(store) != 0)
         goto fail;
     store->healthy = true;
     if (!account_store_current(store)) {
@@ -278,12 +312,19 @@ static int persist_account(AuthStore *store, const AccountRecord *entry)
     int length = dprintf(store->fd, "%s:%d:%s:%s\n", entry->username,
                          HASH_ITERATIONS, salt, hash);
     if (length >= 0 && fsync(store->fd) == 0) {
-        if (fstat(store->fd, &store->file) != 0 || store->file.st_size - start != length) {
+        struct stat next;
+        unsigned char prefix[ACCOUNT_FILE_DIGEST_SIZE], updated[ACCOUNT_FILE_DIGEST_SIZE];
+        if (fstat(store->fd, &next) != 0 || next.st_size - start != length ||
+            !account_digest(store->fd, start, prefix) || memcmp(prefix, store->file_digest, sizeof(prefix)) != 0) {
             store->healthy = false;
             return -1;
         }
-        if (account_store_current(store))
+        if (account_digest(store->fd, next.st_size, updated) && account_path_matches(store->path, &next)) {
+            store->file = next;
+            memcpy(store->file_digest, updated, sizeof(updated));
             return 0;
+        }
+        store->healthy = false;
     }
     if (ftruncate(store->fd, start) != 0 || fsync(store->fd) != 0 ||
         fstat(store->fd, &store->file) != 0)

@@ -10,12 +10,15 @@
 #include <stdbool.h>
 #include <sys/stat.h>
 
+#define ACCOUNT_FILE_DIGEST_SIZE 32
+
 typedef struct AccountRecord AccountRecord;
 typedef struct {
     pthread_mutex_t mutex;
     AccountRecord *accounts;
     const char *path;
     struct stat file;
+    unsigned char file_digest[ACCOUNT_FILE_DIGEST_SIZE];
     int fd;
     bool healthy;
 } AuthStore;
