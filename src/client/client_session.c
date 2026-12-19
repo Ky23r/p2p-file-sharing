@@ -72,14 +72,14 @@ static void close_failed_session_locked(ClientSession *client)
 }
 
 /**
- * @brief Closes a failed control exchange and reports a terminal error.
+ * @brief Reports a terminal control error before waking the input loop.
  * @return REQUEST_FAILED.
  */
 static enum request_result fail_request_locked(ClientSession *client)
 {
-    close_failed_session_locked(client);
     if (!client->stopping && client_signals_number(client->signals) == 0)
         fputs("Invalid response from server or control connection failed. Restart the client to reconnect.\n", stderr);
+    close_failed_session_locked(client);
     return REQUEST_FAILED;
 }
 

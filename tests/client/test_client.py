@@ -351,7 +351,9 @@ class ClientFileTests(unittest.TestCase):
             handler = self.server.peers[1][0]
             handler.request.shutdown(socket.SHUT_RDWR)
         self.assertEqual(client.process.wait(timeout=5), 1)
-        self.assertIn("control connection failed", client.errors())
+        errors = client.errors()
+        self.assertIn("control connection failed", errors)
+        self.assertNotIn("Reading command", errors)
 
     def result(self, peer_port, identity=90):
         self.server.search_response = b"200 1\r\n" + search_row(identity, peer_port)

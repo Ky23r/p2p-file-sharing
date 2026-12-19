@@ -32,7 +32,7 @@ typedef struct {
     uint16_t peer_port;
 } ClientOptions;
 
-enum input_result { INPUT_END, INPUT_EMPTY, INPUT_ERROR, INPUT_INVALID, INPUT_OK };
+enum input_result { INPUT_END, INPUT_EMPTY, INPUT_ERROR, INPUT_CONTROL_FAILURE, INPUT_INVALID, INPUT_OK };
 
 typedef struct {
     int control_failure_fd;
@@ -149,10 +149,8 @@ static enum input_result read_input_line(char **line, size_t *capacity, const In
             errno = ECANCELED;
             return INPUT_ERROR;
         }
-        if (descriptors[1].revents != 0) {
-            errno = ECONNRESET;
-            return INPUT_ERROR;
-        }
+        if (descriptors[1].revents != 0)
+            return INPUT_CONTROL_FAILURE;
         if (descriptors[0].revents & POLLNVAL) {
             errno = EBADF;
             return INPUT_ERROR;
@@ -259,6 +257,8 @@ static enum request_result run_account_command(ClientSession *control_session, b
             OPENSSL_cleanse(password, capacity);
             free(password);
         }
+        if (input == INPUT_CONTROL_FAILURE)
+            return REQUEST_FAILED;
         if (input == INPUT_ERROR) {
             if (client_signals_number(context->signals) == 0)
                 perror("Reading password");
@@ -322,6 +322,8 @@ static int run_client(ClientSession *control_session, uint32_t client_id, uint16
             exit_status = client_session_failed(control_session) ? EXIT_FAILURE : EXIT_SUCCESS;
             break;
         }
+        if (input == INPUT_CONTROL_FAILURE)
+            break;
         if (input == INPUT_ERROR) {
             if (client_signals_number(signals) == 0)
                 perror("Reading command");
