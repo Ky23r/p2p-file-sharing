@@ -289,6 +289,31 @@ class ClientServerIntegrationTests(unittest.TestCase):
         self.owner.send("shares")
         self.owner.expect(f"{name} (pending)")
 
+    def test_unavailable_sources_are_withdrawn_without_a_download(self):
+        directory = self.owner.directory / "public"
+        directory.mkdir()
+        source = directory / "parent.bin"
+        source.write_bytes(b"parent")
+        self.owner.send("share public/parent.bin")
+        self.owner.expect("Shared")
+        self.share("directory.bin", b"file")
+        replaced = self.owner.directory / "directory.bin"
+        cases = ["parent.bin", "directory.bin"]
+        if os.geteuid() != 0:
+            self.share("private.bin", b"private")
+            cases.append("private.bin")
+        for name in cases:
+            self.assertEqual(self.search(self.viewer, name), [self.expected_row(name)])
+        directory.rename(directory.with_name("moved"))
+        replaced.unlink()
+        replaced.mkdir()
+        if "private.bin" in cases:
+            (self.owner.directory / "private.bin").chmod(0)
+        for name in cases:
+            with self.subTest(name=name):
+                eventually(lambda: self.search(self.viewer, name) == [])
+                self.assert_report(20, 20, name)
+
     def test_reshare_missing_source_withdraws_only_its_announcement(self):
         name = "old data.bin"
         self.share(name, b"original")
@@ -310,8 +335,9 @@ class ClientServerIntegrationTests(unittest.TestCase):
         self.assertEqual(self.search(self.viewer, name), [])
         self.assertEqual(catalog.read_bytes(), saved)
         log = self.server.accounts.with_suffix(".db.log").read_text()
-        self.assertEqual(log.count("command=UNSHARE result=200 filename=old%20data.bin"), 1)
-        self.assertNotIn("command=REPORT", log)
+        withdrawals = ("command=UNSHARE result=200 filename=old%20data.bin",
+                       "command=REPORT result=200 client_id=20 owner=20 filename=old%20data.bin")
+        self.assertEqual(sum(log.count(event) for event in withdrawals), 1)
         self.share(name, b"restored")
         self.assertEqual(self.search(self.viewer, name), rows)
         (self.viewer.directory / name).unlink()

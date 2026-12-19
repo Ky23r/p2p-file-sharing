@@ -3,6 +3,7 @@
  * @brief Receives file frames and publishes complete downloads atomically.
  */
 
+#define _GNU_SOURCE
 #include "transfer.h"
 #include "net_io.h"
 #include "protocol.h"
@@ -31,6 +32,13 @@ static const char download_temp_prefix[] = ".p2p-download-";
  */
 static int open_temporary_download(int directory, char name[DOWNLOAD_TEMP_NAME_CAP])
 {
+    /* An unnamed file disappears automatically even if the client is killed. */
+    int unnamed = openat(directory, ".", O_WRONLY | O_TMPFILE | O_CLOEXEC, 0600);
+    if (unnamed >= 0)
+        return unnamed;
+    if (errno != EOPNOTSUPP && errno != EISDIR && errno != EINVAL && errno != ENOENT)
+        return -1;
+
     for (unsigned attempt = 0; attempt < DOWNLOAD_TEMP_ATTEMPTS; ++attempt) {
         unsigned char random[DOWNLOAD_TEMP_RANDOM_BYTES];
         if (RAND_bytes(random, sizeof(random)) != 1) {
@@ -246,10 +254,18 @@ enum download_result download_file(const FileSearchResult *result, const char *n
         goto finish;
     if (fsync(output_fd) != 0)
         goto finish;
-    int closed = close(output_fd);
-    output_fd = -1;
-    if (closed != 0 || linkat(directory_fd, temporary, directory_fd, name, 0) != 0)
-        goto finish;
+    if (*temporary) {
+        int closed = close(output_fd);
+        output_fd = -1;
+        if (closed != 0 || linkat(directory_fd, temporary, directory_fd, name, 0) != 0)
+            goto finish;
+    } else {
+        /* Resolve our own anonymous descriptor without needing AT_EMPTY_PATH privileges. */
+        char descriptor[64];
+        snprintf(descriptor, sizeof(descriptor), "/proc/self/fd/%d", output_fd);
+        if (linkat(AT_FDCWD, descriptor, directory_fd, name, AT_SYMLINK_FOLLOW) != 0)
+            goto finish;
+    }
     outcome = DOWNLOAD_OK;
 finish:;
     int error = errno;

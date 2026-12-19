@@ -8,11 +8,14 @@
 
 #include <pthread.h>
 #include <stdbool.h>
+#include <sys/stat.h>
 
 typedef struct AccountRecord AccountRecord;
 typedef struct {
     pthread_mutex_t mutex;
     AccountRecord *accounts;
+    const char *path;
+    struct stat file;
     int fd;
     bool healthy;
 } AuthStore;
@@ -22,7 +25,7 @@ enum auth_result { AUTH_OK, AUTH_INVALID, AUTH_USER_EXISTS, AUTH_BAD_CREDENTIALS
 /**
  * @brief Opens, locks, and loads the account database.
  * @param[out] store Store initialized on success.
- * @param path Account database path.
+ * @param path Account database path, valid until destruction.
  * @return 0 on success or -1 with errno set.
  * @note Holds an exclusive lock on a mode 0600 regular file owned by the
  * effective user. Invalid records or a missing parent cause startup failure.

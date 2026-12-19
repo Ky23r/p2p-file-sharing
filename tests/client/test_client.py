@@ -864,6 +864,23 @@ class ClientFileTests(unittest.TestCase):
         self.assertEqual(list(client.directory.glob("index.txt.tmp.*")), [])
         self.assertNotIn(b"SHARE 1 two.bin\r\n", self.server.requests)
 
+    def test_relogin_reloads_a_replaced_catalog(self):
+        client = self.client()
+        client.login()
+        self.share(client, "one.bin", b"one")
+        client.send("logout")
+        client.expect("Logged out")
+        catalog = client.directory / "index.txt"
+        other = client.directory / "two.bin"
+        other.write_bytes(b"two")
+        edited = client.directory / "edited"
+        edited.write_text(f"{other.name.encode().hex()}\t{str(other).encode().hex()}\n")
+        edited.replace(catalog)
+        client.login()
+        client.expect("Shared")
+        self.assertEqual(self.peer_get(client, "one.bin"), b"404\r\n")
+        self.assertEqual(self.peer_get(client, "two.bin"), single_frame_reply(b"two"))
+
     def test_same_size_catalog_edit_does_not_get_overwritten_by_unshare(self):
         client = self.client()
         client.login()

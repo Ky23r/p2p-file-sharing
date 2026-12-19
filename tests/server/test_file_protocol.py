@@ -304,6 +304,19 @@ class FileProtocolTests(unittest.TestCase):
         self.assertRegex(log.read_text().splitlines()[-2],
                          r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ START ")
 
+    def test_running_server_reopens_rotated_log(self):
+        log = self.directory / "accounts.db.log"
+        rotated = self.directory / "rotated.log"
+        with self.server.connect() as client:
+            self.assertEqual(client.command("LOGOUT"), b"401")
+            log.rename(rotated)
+            before = rotated.read_bytes()
+            log.write_bytes(b"partial old record")
+            self.assertEqual(client.command("SEARCH missing.bin"), b"401")
+            self.assertEqual(rotated.read_bytes(), before)
+            self.assertTrue(log.read_bytes().startswith(b"partial old record\n"))
+            self.assertIn(b"command=SEARCH result=401\n", log.read_bytes())
+
     def test_custom_log_and_unsafe_log_paths(self):
         custom = self.directory / "custom.log"
         custom_server = Server(self.directory, accounts=self.directory / "custom.db", log=custom)

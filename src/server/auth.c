@@ -186,10 +186,28 @@ static int load_account_records(AuthStore *store)
     return -1;
 }
 
+/** @brief Stops using the cached store if its pathname or contents changed. */
+static bool account_store_current(AuthStore *store)
+{
+    if (!store->healthy)
+        return false;
+    struct stat current;
+    const struct stat *saved = &store->file;
+    store->healthy = lstat(store->path, &current) == 0 &&
+                     current.st_dev == saved->st_dev && current.st_ino == saved->st_ino &&
+                     current.st_nlink == 1 && current.st_size == saved->st_size &&
+                     current.st_mtim.tv_sec == saved->st_mtim.tv_sec &&
+                     current.st_mtim.tv_nsec == saved->st_mtim.tv_nsec &&
+                     current.st_ctim.tv_sec == saved->st_ctim.tv_sec &&
+                     current.st_ctim.tv_nsec == saved->st_ctim.tv_nsec;
+    return store->healthy;
+}
+
 int auth_init(AuthStore *store, const char *path)
 {
     memset(store, 0, sizeof(*store));
     store->fd = -1;
+    store->path = path;
     int error = pthread_mutex_init(&store->mutex, NULL);
     if (error != 0) {
         errno = error;
@@ -207,9 +225,13 @@ int auth_init(AuthStore *store, const char *path)
     }
     if (flock(store->fd, LOCK_EX | LOCK_NB) != 0 || fchmod(store->fd, 0600) != 0)
         goto fail;
-    if (load_account_records(store) != 0)
+    if (fstat(store->fd, &store->file) != 0 || load_account_records(store) != 0)
         goto fail;
     store->healthy = true;
+    if (!account_store_current(store)) {
+        errno = ESTALE;
+        goto fail;
+    }
     return 0;
 
 fail: {
@@ -249,13 +271,25 @@ static int persist_account(AuthStore *store, const AccountRecord *entry)
     encode_hex(entry->salt, SALT_SIZE, salt);
     encode_hex(entry->hash, HASH_SIZE, hash);
     off_t start = lseek(store->fd, 0, SEEK_END);
-    if (start < 0)
-        return -1;
-    if (dprintf(store->fd, "%s:%d:%s:%s\n", entry->username,
-                HASH_ITERATIONS, salt, hash) >= 0 && fsync(store->fd) == 0)
-        return 0;
-    if (ftruncate(store->fd, start) != 0 || fsync(store->fd) != 0)
+    if (start != store->file.st_size) {
         store->healthy = false;
+        return -1;
+    }
+    int length = dprintf(store->fd, "%s:%d:%s:%s\n", entry->username,
+                         HASH_ITERATIONS, salt, hash);
+    if (length >= 0 && fsync(store->fd) == 0) {
+        if (fstat(store->fd, &store->file) != 0 || store->file.st_size - start != length) {
+            store->healthy = false;
+            return -1;
+        }
+        if (account_store_current(store))
+            return 0;
+    }
+    if (ftruncate(store->fd, start) != 0 || fsync(store->fd) != 0 ||
+        fstat(store->fd, &store->file) != 0)
+        store->healthy = false;
+    else
+        (void)account_store_current(store);
     return -1;
 }
 
@@ -265,7 +299,7 @@ enum auth_result auth_register(AuthStore *store, const char *username, const cha
         return AUTH_INVALID;
     pthread_mutex_lock(&store->mutex);
     bool exists = find_account(store, username) != NULL;
-    bool healthy = store->healthy;
+    bool healthy = account_store_current(store);
     pthread_mutex_unlock(&store->mutex);
     if (!healthy)
         return AUTH_ERROR;
@@ -283,7 +317,7 @@ enum auth_result auth_register(AuthStore *store, const char *username, const cha
     }
     enum auth_result result;
     pthread_mutex_lock(&store->mutex);
-    if (!store->healthy)
+    if (!account_store_current(store))
         result = AUTH_ERROR;
     else if (find_account(store, username) != NULL)
         result = AUTH_USER_EXISTS;
@@ -312,7 +346,7 @@ enum auth_result auth_login(AuthStore *store, const char *username, const char *
     pthread_mutex_lock(&store->mutex);
     AccountRecord *entry = find_account(store, username);
     bool exists = entry != NULL;
-    bool healthy = store->healthy;
+    bool healthy = account_store_current(store);
     if (exists) {
         memcpy(salt, entry->salt, sizeof(salt));
         memcpy(expected, entry->hash, sizeof(expected));
@@ -327,6 +361,11 @@ enum auth_result auth_login(AuthStore *store, const char *username, const char *
     OPENSSL_cleanse(expected, sizeof(expected));
     OPENSSL_cleanse(salt, sizeof(salt));
     if (hashed != 0)
+        return AUTH_ERROR;
+    pthread_mutex_lock(&store->mutex);
+    healthy = account_store_current(store);
+    pthread_mutex_unlock(&store->mutex);
+    if (!healthy)
         return AUTH_ERROR;
     return exists && difference == 0 ? AUTH_OK : AUTH_BAD_CREDENTIALS;
 }

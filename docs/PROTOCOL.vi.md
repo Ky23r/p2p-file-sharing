@@ -131,6 +131,10 @@ mới. Client có thể đăng ký trước khi gửi `HELLO`.
 | `500` | Server không thêm hoặc không đồng bộ được bản ghi mới. Nếu lỗi xảy ra khi ghi hoặc đồng bộ, server cố hoàn tác lần ghi. Nếu hoàn tác cũng lỗi, các request tài khoản sau đó truy cập kho trả `500`. |
 | `200` | Server đã tạo tài khoản và đồng bộ xuống đĩa. Client vẫn chưa đăng nhập. |
 
+Server kiểm tra file tài khoản còn khớp với database đã nạp. Khi phát hiện
+file bị sửa hoặc bị thay từ bên ngoài, các thao tác tài khoản truy cập kho
+trả `500` cho đến khi khởi động lại. Dừng server trước khi sửa hoặc thay database.
+
 ### LOGIN — Đăng nhập
 
 **Request** `LOGIN <username> <password>`
@@ -150,10 +154,11 @@ này.
 | `409` | Thông tin đăng nhập đúng nhưng ID mà client đã khai báo đang được một kết nối khác dùng để đăng nhập. Client có thể thử lại khi ID đó được giải phóng. |
 | `200` | Thông tin đăng nhập đúng, client đã khai báo endpoint và ID chưa được dùng. Server kích hoạt endpoint và giữ riêng ID. |
 
-Cùng một tài khoản có thể đăng nhập trên nhiều kết nối nếu mỗi kết
-nối dùng một ID khác nhau. Sau khi nhận `200`, client gửi lại `SHARE`
-cho từng file đã lưu còn đọc được. Danh sách chia sẻ của phiên trên
-server ban đầu rỗng.
+Cùng một tài khoản có thể đăng nhập trên nhiều kết nối nếu mỗi kết nối
+dùng một ID khác nhau. Trước khi gửi yêu cầu đăng nhập, client đọc lại danh
+mục đã lưu. Nếu không đọc được danh mục, client báo lỗi cục bộ và vẫn chưa
+đăng nhập. Sau khi nhận `200`, client gửi lại `SHARE` cho từng file còn đọc
+được. Danh sách chia sẻ của phiên trên server ban đầu rỗng.
 
 ### LOGOUT — Đăng xuất
 
@@ -232,14 +237,14 @@ nối gửi request.
 | `200` | Kết nối này có chia sẻ đúng tên file. Server gỡ mục của kết nối này. |
 | `200` | Client đã đăng nhập nhưng kết nối này không chia sẻ tên file đó. Server không có mục nào để gỡ trên kết nối này. Các mục chia sẻ của client khác được giữ nguyên. |
 
-Lệnh `unshare NAME` trên CLI xóa mục đã lưu trước. Client chỉ gửi
-`UNSHARE` qua TCP khi đang đăng nhập.
-Khi người dùng chạy lại `share PATH`, client cũng gửi `UNSHARE` nếu
-phân giải được thư mục cha và xác nhận đúng đường dẫn đang chia sẻ
-đã mất. Khi đó client giữ mục đã lưu ở trạng thái `pending` để khôi phục.
-Trong cả hai trường hợp, client ngừng phục vụ yêu cầu tải mới. Nếu
-server từ chối gỡ, mục trên server có thể còn đến khi gỡ thành công,
-đăng xuất hoặc ngắt kết nối.
+Lệnh `unshare NAME` trên CLI xóa mục đã lưu trước. Client chỉ gửi `UNSHARE`
+qua TCP khi đang đăng nhập. Một lần chạy lại `share PATH` thất bại cũng có
+thể dẫn đến `UNSHARE` nếu nguồn đã lưu của tên file đó không còn là file
+thường có thể đọc. Client giữ mục này ở trạng thái `pending` để khôi phục.
+Client cũng kiểm tra các nguồn đang chia sẻ trong nền và xếp `REPORT` của
+chủ file khi phát hiện nguồn không khả dụng. Client ngừng phục vụ yêu cầu
+tải mới cho file đã gỡ. Nếu server từ chối `UNSHARE`, mục trên server có thể
+còn đến khi gỡ thành công, đăng xuất hoặc ngắt kết nối.
 
 ### SEARCH — Tìm client đang chia sẻ file
 
@@ -360,10 +365,12 @@ cùng tên.
 - Trước khi kết nối peer, bên tải từ chối đích trùng đường dẫn file
   cấu hình, danh mục hoặc file khóa của danh mục, kể cả khi file đã mất.
   Tên giống nhau trong thư mục khác vẫn được phép.
-- Client ghi vào file tạm và lưu dưới tên yêu cầu sau khi nhận đủ
-  payload của frame cuối và đồng bộ file. Client không chờ EOF. Nếu
-  file đích đã tồn tại, client giữ nguyên file đó. Khi lỗi hoặc hủy
-  trước khi lưu tên đích, client cố xóa file tạm của mình.
+- Client ghi vào file tạm và lưu dưới tên yêu cầu sau khi nhận đủ payload
+  của frame cuối và đồng bộ file. Client không chờ EOF và giữ nguyên file
+  đích đã tồn tại. Trên hệ thống file Linux hỗ trợ `O_TMPFILE`, file tải dở
+  không có tên trong thư mục nên hệ điều hành tự thu hồi khi client thoát.
+  Hệ thống file khác dùng file tạm có tên. Client cố xóa file này khi gặp
+  lỗi hoặc dừng bình thường. Dừng cưỡng bức có thể để lại file tạm loại này.
 - Bên tải cố gửi `REPORT` khi lỗi kết nối peer, timeout hoặc lỗi
   truyền từ phía peer nếu phiên control còn dùng được. Hủy tải, lỗi
   file local và lỗi kết nối peer `EMFILE`, `ENFILE`,

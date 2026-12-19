@@ -47,6 +47,8 @@ int main(void)
     assert(shared_index_load(catalog) == NULL); /* One writer per catalog. */
     SharedFile entry;
     assert(shared_index_add(index, source, &entry) == 0);
+    assert(unlink(lock) == 0);
+    assert(shared_index_load(catalog) == NULL); /* The current catalog inode stays locked. */
     assert(strcmp(entry.name, name) == 0);
     assert(shared_index_add(index, source, &entry) == 0); /* Idempotent local add. */
     assert(shared_index_get(index, 0, &entry));

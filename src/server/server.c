@@ -432,9 +432,12 @@ static void accept_client(int listener, ServerState *server)
  * @brief Polls the listener and shutdown pipe until the server stops.
  * @param listener Server listening socket.
  * @param server Shared directory server state.
+ * @param ip Bind address printed when ready.
+ * @param port TCP port printed when ready.
+ * @param[out] started Set when the server reaches readiness.
  * @return 0 after shutdown or -1 on error.
  */
-static int run_server(int listener, ServerState *server)
+static int run_server(int listener, ServerState *server, const char *ip, uint32_t port, bool *started)
 {
     int notification[2];
     if (pipe(notification) != 0)
@@ -452,6 +455,9 @@ static int run_server(int listener, ServerState *server)
     struct pollfd descriptors[2] = {
         {listener, POLLIN, 0}, {notification[0], POLLIN, 0}
     };
+    *started = true;
+    service_log_write(&server->log, "START bind=%s port=%u", ip, port);
+    printf("Listening on %s:%u\n", ip, port);
     puts("READY");
     fflush(stdout);
     for (;;) {
@@ -474,10 +480,12 @@ static int run_server(int listener, ServerState *server)
             accept_client(listener, server);
     }
 
-close_pipe:
+close_pipe:;
+    int saved = errno;
     signal_fd = -1;
     close(notification[0]);
     close(notification[1]);
+    errno = saved;
     return result;
 }
 
@@ -548,7 +556,7 @@ int main(int argc, char **argv)
             log_path = default_log;
         }
     }
-    if (log_path == NULL || service_log_init(&server.log, log_path) != 0) {
+    if (log_path == NULL || service_log_init(&server.log, log_path, server.auth.fd) != 0) {
         perror("service log");
         free(default_log);
         session_manager_destroy(&server.sessions);
@@ -556,29 +564,20 @@ int main(int argc, char **argv)
         return 1;
     }
     free(default_log);
-    struct stat accounts_info, log_info;
-    if (fstat(server.auth.fd, &accounts_info) != 0 || fstat(server.log.fd, &log_info) != 0 ||
-        (accounts_info.st_dev == log_info.st_dev && accounts_info.st_ino == log_info.st_ino)) {
-        fprintf(stderr, "service log must be separate from account storage\n");
-        service_log_destroy(&server.log);
-        session_manager_destroy(&server.sessions);
-        auth_destroy(&server.auth);
-        return 1;
-    }
-    service_log_write(&server.log, "START bind=%s port=%u", ip, port);
     int listener = open_listener(&address);
     int result = -1;
+    bool started = false;
     if (listener < 0)
         perror("listen");
     else {
-        printf("Listening on %s:%u\n", ip, port);
-        result = run_server(listener, &server);
+        result = run_server(listener, &server, ip, port, &started);
         if (result != 0)
             perror("server loop");
         close(listener);
     }
     session_shutdown(&server.sessions);
-    service_log_write(&server.log, "STOP");
+    if (started)
+        service_log_write(&server.log, "STOP");
     service_log_destroy(&server.log);
     session_manager_destroy(&server.sessions);
     auth_destroy(&server.auth);

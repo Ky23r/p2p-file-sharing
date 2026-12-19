@@ -455,6 +455,47 @@ class ServerTests(unittest.TestCase):
                 self.assert_startup_error(server.accounts)
                 self.assertEqual(server.accounts.read_bytes(), raw)
 
+    def test_live_account_replacement_rejects_login_and_registration(self):
+        server = self.start()
+        with server.connect() as client:
+            self.register(client)
+            original = server.accounts.read_bytes()
+            backup = server.accounts.with_name("accounts.saved")
+            server.accounts.rename(backup)
+            server.accounts.write_bytes(original)
+            self.assertEqual(client.command("REGISTER newuser " + PASSWORD), b"500")
+            self.assertEqual(client.command("HELLO 10 9001"), b"200")
+            self.assertEqual(client.command("LOGIN alice " + PASSWORD), b"500")
+            self.assertEqual(backup.read_bytes(), original)
+            self.assertEqual(server.accounts.read_bytes(), original)
+        server.stop()
+        with self.start().connect() as client:
+            self.assertEqual(client.command("HELLO 10 9001"), b"200")
+            self.login(client)
+
+    def test_live_account_edit_rejects_cached_credentials(self):
+        server = self.start()
+        with server.connect() as client:
+            self.register(client)
+            saved = server.accounts.stat()
+            server.accounts.write_bytes(server.accounts.read_bytes().replace(b"alice:", b"carol:", 1))
+            os.utime(server.accounts, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+            self.assertEqual(client.command("HELLO 10 9001"), b"200")
+            self.assertEqual(client.command("LOGIN alice " + PASSWORD), b"500")
+
+    def test_occupied_server_port_does_not_log_a_start_or_stop(self):
+        log = self.directory / "server.log"
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen(1)
+            result = subprocess.run([str(BINARY), "--port", str(occupied.getsockname()[1]),
+                                     "--accounts", str(self.directory / "accounts.db"), "--log", str(log)],
+                                    cwd=self.directory, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn(b"READY", result.stdout)
+        self.assertIn(b"listen", result.stderr)
+        self.assertTrue(not log.exists() or log.read_bytes() == b"")
+
     def test_account_lock_and_unsafe_paths(self):
         server = self.start()
         self.assert_startup_error(server.accounts)

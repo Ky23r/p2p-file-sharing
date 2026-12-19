@@ -117,6 +117,21 @@ int shared_file_probe(const char *path)
     return 0;
 }
 
+bool shared_file_is_unavailable(int error)
+{
+    return error == ENOENT || error == ENOTDIR || error == ELOOP ||
+           error == EINVAL || error == EACCES || error == EPERM;
+}
+
+static bool source_unavailable(const char *path)
+{
+    int fd = shared_file_open(path, NULL);
+    if (fd < 0)
+        return shared_file_is_unavailable(errno);
+    close(fd);
+    return false;
+}
+
 /**
  * @brief Checks that the on-disk catalog still has the expected metadata.
  */
@@ -203,8 +218,9 @@ static int save_catalog(SharedIndex *index, size_t count, size_t skip)
             error = errno;
         int next_fd = -1;
         if (error == 0) {
-            next_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-            if (next_fd < 0)
+            if (flock(fd, LOCK_EX | LOCK_NB) != 0)
+                error = errno;
+            else if ((next_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0)
                 error = errno;
         }
         if (fclose(file) != 0 && error == 0)
@@ -254,7 +270,7 @@ static bool valid_path(const char *path)
  * @param index Catalog being initialized under its file lock.
  * @return 0 on success or -1 with errno set.
  */
-static int load_catalog(SharedIndex *index)
+static int load_catalog(SharedIndex *index, const SharedIndex *previous)
 {
     /* Reserve even an empty catalog before downloads can claim its pathname. */
     int fd = open(index->path, O_RDONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
@@ -270,6 +286,24 @@ static int load_catalog(SharedIndex *index)
     if (!S_ISREG(info.st_mode) || info.st_uid != geteuid() || info.st_nlink != 1) {
         close(fd);
         errno = EINVAL;
+        return -1;
+    }
+    if (previous != NULL && info.st_dev == previous->catalog.st_dev && info.st_ino == previous->catalog.st_ino) {
+        /* Read through the existing lock, which belongs to its open file description. */
+        close(fd);
+        fd = fcntl(previous->catalog_fd, F_DUPFD_CLOEXEC, 0);
+        if (fd < 0)
+            return -1;
+        if (lseek(fd, 0, SEEK_SET) < 0) {
+            int error = errno;
+            close(fd);
+            errno = error;
+            return -1;
+        }
+    } else if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int error = errno;
+        close(fd);
+        errno = error;
         return -1;
     }
     index->catalog = info;
@@ -307,6 +341,14 @@ static int load_catalog(SharedIndex *index)
     }
     if (error == 0 && ferror(file))
         error = errno == 0 ? EIO : errno;
+    struct stat current;
+    if (error == 0) {
+        if (lstat(index->path, &current) != 0)
+            error = errno;
+        else if (!catalog_metadata_matches(&info, &current) ||
+                 info.st_ctim.tv_sec != current.st_ctim.tv_sec || info.st_ctim.tv_nsec != current.st_ctim.tv_nsec)
+            error = ESTALE;
+    }
     if (error == 0) {
         index->catalog_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
         if (index->catalog_fd < 0)
@@ -367,7 +409,7 @@ SharedIndex *shared_index_load(const char *path)
         errno = EINVAL;
         goto fail;
     }
-    if (flock(index->lock_fd, LOCK_EX | LOCK_NB) != 0 || load_catalog(index) != 0)
+    if (flock(index->lock_fd, LOCK_EX | LOCK_NB) != 0 || load_catalog(index, NULL) != 0)
         goto fail;
     return index;
 fail:
@@ -375,6 +417,32 @@ fail:
     shared_index_destroy(index);
     errno = error;
     return NULL;
+}
+
+int shared_index_reload(SharedIndex *index)
+{
+    SharedIndex replacement = {.path = index->path, .catalog_fd = -1};
+    pthread_mutex_lock(&index->writer);
+    int result = load_catalog(&replacement, index);
+    int error = errno;
+    if (result == 0) {
+        pthread_mutex_lock(&index->mutex);
+        close(index->catalog_fd);
+        free(index->entries);
+        index->catalog_fd = replacement.catalog_fd;
+        index->catalog = replacement.catalog;
+        index->entries = replacement.entries;
+        index->count = replacement.count;
+        index->capacity = replacement.capacity;
+        pthread_mutex_unlock(&index->mutex);
+    } else {
+        if (replacement.catalog_fd >= 0)
+            close(replacement.catalog_fd);
+        free(replacement.entries);
+    }
+    pthread_mutex_unlock(&index->writer);
+    errno = error;
+    return result;
 }
 
 void shared_index_destroy(SharedIndex *index)
@@ -447,40 +515,38 @@ int shared_index_add(SharedIndex *index, const char *path, SharedFile *entry)
     return result;
 }
 
-bool shared_index_suspend_missing(SharedIndex *index, const char *path, SharedFile *entry)
+bool shared_index_suspend_unavailable(SharedIndex *index, const char *path)
 {
-    /* realpath(path) failed. Resolve the parent only, so that a typo in
-     * a different directory cannot withdraw a share with the same name. */
     const char *slash = strrchr(path, '/');
     const char *name = slash == NULL ? path : slash + 1;
     if (!protocol_valid_filename(name))
         return false;
-    char *dir = slash == NULL ? strdup(".") : strndup(path, (size_t)(name - path));
-    if (dir == NULL)
-        return false;
-    char *parent = realpath(dir, NULL);
-    free(dir);
-    if (parent == NULL)
-        return false;
-    char canonical[FILE_PATH_CAP];
-    int n = snprintf(canonical, sizeof(canonical), "%s%s%s", parent, strcmp(parent, "/") ? "/" : "", name);
-    free(parent);
-    struct stat info;
-    if (n < 0 || (size_t)n >= sizeof(canonical) || lstat(canonical, &info) == 0 || errno != ENOENT)
-        return false;
-
-    /* Only the CLI adds or republishes a path. A GET may already have
-     * suspended it and queued its own report while we checked the disk. */
+    SharedFile seen;
     pthread_mutex_lock(&index->mutex);
     size_t pos = find_catalog_entry(index, name);
+    bool announced = pos < index->count && index->entries[pos].announced;
+    if (announced)
+        seen = index->entries[pos];
+    pthread_mutex_unlock(&index->mutex);
+    /* A failed command alone is not evidence against a saved path. */
+    if (!announced || !source_unavailable(seen.path))
+        return false;
+    pthread_mutex_lock(&index->mutex);
+    pos = find_catalog_entry(index, name);
     bool suspend = pos < index->count && index->entries[pos].announced &&
-                   strcmp(index->entries[pos].path, canonical) == 0;
-    if (suspend) {
+                   index->entries[pos].generation == seen.generation;
+    if (suspend)
         index->entries[pos].announced = false;
-        *entry = index->entries[pos];
-    }
     pthread_mutex_unlock(&index->mutex);
     return suspend;
+}
+
+void shared_index_check_sources(SharedIndex *index)
+{
+    SharedFile entry;
+    for (size_t i = 0; shared_index_get(index, i, &entry); ++i)
+        if (entry.announced && source_unavailable(entry.path))
+            shared_index_invalidate(index, entry.name, entry.generation);
 }
 
 int shared_index_remove(SharedIndex *index, const char *name)

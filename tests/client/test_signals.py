@@ -173,16 +173,30 @@ class ClientSignalTests(unittest.TestCase):
 
         deadline = time.monotonic() + 3
         while True:
-            partials = list(client.directory.glob(".p2p-download-*"))
-            if len(partials) == 1 and partials[0].read_bytes() == b"abc":
-                break
-            if time.monotonic() >= deadline:
-                self.fail(f"Client never saved the partial download: {client.output!r}")
-            time.sleep(0.01)
+            directory = f"{client.directory}/"
+            partials = Path(f"/proc/{client.process.pid}/fd")
+            for fd in partials.iterdir():
+                try:
+                    target = os.readlink(fd)
+                    if target.startswith((directory + "#", directory + ".p2p-download-")) and fd.read_bytes() == b"abc":
+                        break
+                except FileNotFoundError:
+                    continue
+            else:
+                if time.monotonic() >= deadline:
+                    self.fail(f"Client never saved the partial download: {client.output!r}")
+                time.sleep(0.01)
+                continue
+            break
         self.assertIsNone(client.process.poll(), "Client exited before cancellation")
         self.assertFalse((client.directory / filename).exists())
 
-        self.assert_signal_exit(client, signum)
+        if signum == signal.SIGKILL:
+            self.assertEqual(list(client.directory.glob(".p2p-download-*")), [])
+            client.process.kill()
+            self.assertEqual(client.process.wait(timeout=5), -signal.SIGKILL)
+        else:
+            self.assert_signal_exit(client, signum)
 
         self.assertFalse((client.directory / filename).exists(), "Cancellation published an incomplete file")
         self.assertEqual(list(client.directory.glob(".p2p-download-*")), [],
@@ -196,6 +210,14 @@ class ClientSignalTests(unittest.TestCase):
 
     def test_sigterm_removes_partial_stalled_download(self):
         self.cancel_stalled_download(signal.SIGTERM)
+
+    def test_forced_stop_leaves_no_partial_download(self):
+        try:
+            fd = os.open(self.directory, os.O_TMPFILE | os.O_WRONLY, 0o600)
+        except OSError as error:
+            self.skipTest(f"test directory does not support unnamed files: {error}")
+        os.close(fd)
+        self.cancel_stalled_download(signal.SIGKILL)
 
     def test_signals_stop_idle_client_with_partial_peer_requests(self):
         for signum in (signal.SIGINT, signal.SIGTERM):

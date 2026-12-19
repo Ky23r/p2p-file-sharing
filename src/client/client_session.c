@@ -24,6 +24,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#define SOURCE_CHECK_INTERVAL_MS 1000
+
 struct ClientSession {
     NetReader server;
     char *response;
@@ -203,16 +205,17 @@ static enum request_result withdraw_share(ClientSession *client, const char *nam
 }
 
 /**
- * @brief Reports a local share error and withdraws a matching missing source.
+ * @brief Reports a local share error and withdraws a matching unavailable source.
  */
 static enum request_result handle_share_failure(ClientSession *client, const char *path, int error)
 {
     fprintf(stderr, "Cannot share file: %s.\n", path == NULL ? "missing path" : strerror(error));
-    SharedFile missing;
-    if (path != NULL && error == ENOENT && shared_index_suspend_missing(client->index, path, &missing)) {
-        if (withdraw_share(client, missing.name) == REQUEST_FAILED)
+    if (path != NULL && shared_file_is_unavailable(error) && shared_index_suspend_unavailable(client->index, path)) {
+        const char *slash = strrchr(path, '/');
+        const char *name = slash == NULL ? path : slash + 1;
+        if (withdraw_share(client, name) == REQUEST_FAILED)
             return REQUEST_FAILED;
-        fprintf(stderr, "Share %s is pending. Restore the file and share it again.\n", missing.name);
+        fprintf(stderr, "Share %s is pending. Restore the file and share it again.\n", name);
     }
     return REQUEST_REJECTED;
 }
@@ -286,9 +289,13 @@ static void *control_monitor_main(void *argument)
         {client->server.fd, POLLRDHUP, 0}, {shared_index_change_fd(client->index), POLLIN, 0}
     };
     while (!client->stopping && !client->failed) {
-        int ready = poll(events, 2, -1);
+        int ready = poll(events, 2, SOURCE_CHECK_INTERVAL_MS);
         if (ready < 0 && errno == EINTR)
             continue;
+        if (ready == 0) {
+            shared_index_check_sources(client->index);
+            continue;
+        }
         eventfd_t changes;
         if (ready < 0 || events[0].revents != 0 || !(events[1].revents & POLLIN)) {
             pthread_mutex_lock(&client->mutex);
@@ -401,10 +408,12 @@ enum request_result client_session_account(ClientSession *client, char *request,
 {
     pthread_mutex_lock(&client->mutex);
     enum request_result result = REQUEST_REJECTED;
-    if (strlen(request) <= CONTROL_LINE_MAX + 1U)
-        result = exchange_status_locked(client, registering ? CMD_REGISTER : CMD_LOGIN, request);
-    else
+    if (strlen(request) > CONTROL_LINE_MAX + 1U)
         fputs("Account request is too long.\n", stderr);
+    else if (!registering && !client->logged_in && !client->failed && shared_index_reload(client->index) != 0)
+        fprintf(stderr, "Cannot reload shared catalog: %s.\n", strerror(errno));
+    else
+        result = exchange_status_locked(client, registering ? CMD_REGISTER : CMD_LOGIN, request);
     OPENSSL_cleanse(request, capacity);
     if (result == REQUEST_OK) {
         puts(registering ? "Registered" : "Logged in");

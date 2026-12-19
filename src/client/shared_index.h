@@ -27,10 +27,13 @@ typedef struct SharedIndex SharedIndex;
  * @brief Loads the catalog and holds its exclusive lock.
  * @param path Catalog path.
  * @return Owned catalog state, or NULL with errno set.
- * @note Copies the path and holds the .lock file until destruction. An invalid
- * existing catalog is left intact.
+ * @note Holds locks on the .lock file and the catalog inode until destruction.
+ * An invalid existing catalog is left intact.
  */
 SharedIndex *shared_index_load(const char *path);
+
+/** @brief Reloads the saved catalog before login. Failure retains the old entries. */
+int shared_index_reload(SharedIndex *index);
 
 /**
  * @brief Releases the catalog and its file lock.
@@ -50,14 +53,16 @@ void shared_index_destroy(SharedIndex *index);
 int shared_index_add(SharedIndex *index, const char *path, SharedFile *entry);
 
 /**
- * @brief Makes a matching missing source pending again.
+ * @brief Makes a matching unavailable source pending again.
  * @param index Open catalog.
  * @param path Source path whose explicit retry failed.
- * @param[out] entry Copy of the suspended entry, for UNSHARE.
  * @return true when a matching active publication was suspended.
  * @note Retains the saved path so the user can share the file again.
  */
-bool shared_index_suspend_missing(SharedIndex *index, const char *path, SharedFile *entry);
+bool shared_index_suspend_unavailable(SharedIndex *index, const char *path);
+
+/** @brief Queues owner reports for announced files that can no longer be opened. */
+void shared_index_check_sources(SharedIndex *index);
 
 /**
  * @brief Removes a basename from the catalog and persists the change.
@@ -135,6 +140,9 @@ bool shared_index_next_failure(SharedIndex *index, SharedFile *entry);
  * @note Reads one byte and checks whether EOF agrees with a zero-length file.
  */
 int shared_file_probe(const char *path);
+
+/** @brief Identifies source errors that mean a file is no longer available. */
+bool shared_file_is_unavailable(int error);
 
 /**
  * @brief Opens the source for an active GET and captures its generation.

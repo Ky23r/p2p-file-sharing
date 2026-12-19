@@ -132,6 +132,11 @@ Registration is allowed before `HELLO`.
 | `500` | The server could not append or sync the new record. If writing or syncing fails, it attempts to undo the write. If that also fails, later account requests that reach the store return `500`. |
 | `200` | The account was created and synced to disk. The client remains logged out. |
 
+The server checks that the account file still matches the database it loaded.
+If it detects an external edit or replacement, account operations that reach
+the store return `500` until restart. Stop the server before editing or
+replacing the database.
+
 ### LOGIN — Sign in
 
 **Request** `LOGIN <username> <password>`
@@ -151,10 +156,11 @@ requirement.
 | `409` | The credentials are correct, but a different logged-in connection is using the ID announced by the client. The client can retry when the ID is released. |
 | `200` | The credentials are correct, an endpoint has been announced and its ID is available. The server activates the endpoint and reserves the ID. |
 
-Several connections can use the same account as long as their active
-IDs differ. After receiving `200`, the client sends `SHARE` again for
-each readable file in its saved catalog. The server starts the session
-with an empty share list.
+Several connections can use the same account as long as their active IDs
+differ. Before requesting login, the shipped client reloads its saved catalog.
+If it cannot load the catalog, it reports a local error and stays logged out.
+After receiving `200`, it sends `SHARE` again for each readable file. The
+server starts the session with an empty share list.
 
 ### LOGOUT — Sign out
 
@@ -233,13 +239,13 @@ shares.
 | `200` | The client is logged in but this connection does not share the filename. There is nothing to remove from this connection. Other clients' listings stay available. |
 
 The CLI command `unshare NAME` removes the saved entry first. The client
-sends `UNSHARE` over TCP only while logged in. A retry
-of `share PATH` can also trigger `UNSHARE` if the client can resolve the
-parent directory and confirm that the exact advertised path is missing.
-In that case the client keeps the saved entry as `pending` for recovery.
-In both cases it stops serving new requests. If the server rejects the
-withdrawal, its listing may remain until a successful withdrawal, logout
-or disconnect.
+sends `UNSHARE` over TCP only while logged in. A failed retry of `share PATH`
+can also trigger `UNSHARE` when the saved source for that basename is no longer
+a readable regular file. The client keeps that entry as `pending` for recovery.
+It also checks announced sources in the background and queues an owner `REPORT`
+for any source it finds unavailable. The client stops serving new requests for
+withdrawn files. If the server rejects `UNSHARE`, its listing may remain until
+a successful withdrawal, logout or disconnect.
 
 ### SEARCH — Find peers sharing a file
 
@@ -357,11 +363,13 @@ older transfer cannot invalidate a newer publication of the same name.
 - Before connecting, the downloader rejects destinations matching its
   configuration, catalog or catalog lock path, even if the file is missing.
   The same basename in a different directory is allowed.
-- The client writes to a temporary file and publishes it under the
-  requested name after receiving the complete final payload and syncing
-  the file. It does not wait for EOF. An existing destination is preserved.
-  On failure or cancellation before publication, the client attempts to
-  remove its temporary file.
+- The client writes to a temporary file and publishes it under the requested
+  name after receiving the complete final payload and syncing the file. It does
+  not wait for EOF. An existing destination is preserved. On Linux filesystems
+  supporting `O_TMPFILE`, unfinished downloads have no directory entry, so the
+  operating system reclaims them when the client exits. Other filesystems use a
+  named temporary file which the client attempts to remove on failure or
+  graceful cancellation. A forced stop may leave that fallback file behind.
 - The downloader attempts a `REPORT` for connection, timeout and remote
   transfer failures while its control session is usable. Cancellation,
   local file errors, and peer-connect errors `EMFILE`, `ENFILE`, `ENOMEM`
