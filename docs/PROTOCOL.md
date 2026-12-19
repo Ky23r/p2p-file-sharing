@@ -18,7 +18,7 @@ sequenceDiagram
     participant B as Downloader
     A->>S: HELLO, REGISTER if needed, LOGIN
     B->>S: HELLO, LOGIN
-    A->>S: SHARE filename
+    A->>S: SHARE id filename
     B->>S: SEARCH filename
     S-->>B: 200 count and endpoint rows
     B->>A: GET owner-id filename on a separate TCP socket

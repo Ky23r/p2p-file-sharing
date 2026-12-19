@@ -58,6 +58,10 @@ các lệnh dưới đây trực tiếp vào client tương ứng.
 | 6 | A: `unshare hello.txt`; B: `search hello.txt` | `Unshared`, sau đó `Found 0` |
 | 7 | A: `logout`; B: `search empty.bin` | `Found 0`. Login lại ở A để đăng lại file còn trong danh mục |
 
+Nếu chạy thêm [test qua TCP](#test-qua-tcp), hãy thử `GET` thành công và
+thử sai ID sau bước 1, trước bước 6. Thử mã `404` ngay sau bước 6, khi A
+vẫn đang đăng nhập.
+
 Đối chiếu file tải về bằng các lệnh shell sau.
 
 ```sh
@@ -66,34 +70,84 @@ cmp .demo/source/empty.bin .demo/b/downloads/empty.bin
 cmp '.demo/source/sample +%.bin' '.demo/b/downloads/sample +%.bin'
 ```
 
-Nhập `quit` ở client và dùng Ctrl+C để dừng server. Nếu chạy lại demo với
-cùng tên file, hãy chuyển file tải cũ sang thư mục khác.
+Sau khi kiểm tra xong, nhập `quit` ở client và dùng Ctrl+C để dừng server.
+Nếu chạy lại demo với cùng tên file, hãy chuyển file tải cũ sang thư mục khác.
+
+### Kiểm tra sinh ID tự động
+
+Giữ server demo đang chạy và mở thêm một shell Ubuntu trong thư mục dự án.
+Chạy lần lượt các lệnh dưới đây. Ghi lại ID client hiện lúc khởi động và
+nhập `quit` sau mỗi lượt chạy.
+
+```sh
+id_dir=$(mktemp -d)
+./client --config "$id_dir/a.id" --index "$id_dir/a.index" --peer-port 9011
+./client --config "$id_dir/b.id" --index "$id_dir/b.index" --peer-port 9012
+./client --config "$id_dir/a.id" --index "$id_dir/a.index" --peer-port 9011
+```
+
+Hai lượt đầu sinh và lưu ID vào hai file cấu hình mới. So sánh hai ID này,
+rồi kiểm tra lượt thứ ba dùng lại ID của lượt đầu.
 
 ## Test qua TCP
 
-Giữ server demo đang chạy và client A đã login, đang chia sẻ `hello.txt`.
+Giữ server demo và client A đang chạy. Chạy ba lệnh đầu sau khi A chia sẻ
+`hello.txt`. Sau khi A chạy `unshare hello.txt`, chạy lệnh cuối trước khi
+đăng xuất A.
+
+### Từ Ubuntu trong VM
 
 ```sh
 python3 tools/protocol_test.py server --host 127.0.0.1 --port 9000
 python3 tools/protocol_test.py peer --host 127.0.0.1 --port 9001 \
   --id 20 --file hello.txt --expected .demo/source/hello.txt
+python3 tools/protocol_test.py peer --host 127.0.0.1 --port 9001 \
+  --id 21 --file hello.txt --expect-status 409
+python3 tools/protocol_test.py peer --host 127.0.0.1 --port 9001 \
+  --id 20 --file hello.txt --expect-status 404
 ```
 
-Khi test từ máy host, dùng `ip -4 addr` trong Ubuntu để lấy IPv4 VM và
-thay cho `127.0.0.1`. Chạy script Python từ gói source trên host. Trên
-Windows, dùng `python` và có thể bỏ `--expected` nếu chưa có file nguồn.
-Test server tạo một tài khoản ứng dụng tên ngẫu nhiên trong database.
-Test peer kiểm tra các frame và in kích thước cùng SHA-256. Khi có
-`--expected`, test đối chiếu nội dung tải được với file nguồn.
-Dùng `--id 21 --expect-status 409` để thử sai ID hoặc
-`--id 20 --expect-status 404` sau khi A unshare.
+### Từ Windows host hoặc máy khác trên LAN
 
-Server demo lắng nghe trên tất cả giao diện IPv4 trong guest. Với NAT,
-máy host VMware có thể kết nối vào VM. Nếu test từ máy khác trên LAN,
-dùng mạng Bridged có thể truy cập hoặc chuyển tiếp các cổng cần dùng.
-Server ghi nhận IPv4 nguồn của kết nối control. Client tải file cần kết nối
-được đến cổng peer của client chia sẻ. Mỗi client đang chạy cần file ID
-và cổng peer riêng. Xem tùy chọn bằng `./server --help` và `./client --help`.
+Trong Ubuntu, chạy `ip -4 addr` để lấy IPv4 của VM trên mạng mà máy test
+có thể truy cập. Khi dùng NAT, Windows host cần kết nối được với mạng ảo
+của VM, thường là VMnet8. Nếu test từ máy khác trên LAN, dùng Bridged khi
+mạng LAN cho phép và kiểm tra máy đó kết nối được tới VM. Nếu dùng NAT có
+chuyển tiếp cổng, có thể test TCP trực tiếp qua địa chỉ và cổng đã ánh xạ
+trên host. Để test trọn luồng `SEARCH` và `GET`, máy tải còn phải kết nối
+được đến endpoint peer mà `SEARCH` trả về.
+
+`SEARCH` trả địa chỉ IPv4 nguồn của kết nối control từ bên chia sẻ. Theo
+mặc định, A kết nối qua `127.0.0.1`, nên kết quả chứa `127.0.0.1` ngay cả
+khi bên tải ở ngoài VM. Để test từ ngoài VM bằng endpoint được trả về,
+khởi động A trong Ubuntu với IPv4 của VM trước khi đăng nhập và chia sẻ.
+Nếu A đang chạy, hãy thoát rồi mở lại.
+
+```sh
+read -r -p 'IPv4 của VM: ' vm_ip
+SERVER_IP="$vm_ip" bash scripts/demo.sh a
+```
+
+Trên Windows, mở PowerShell trong thư mục source đã giải nén. Khi server
+và A đang chạy, kiểm tra cả hai cổng đều hiện `TcpTestSucceeded : True`.
+Chạy các lệnh Python theo cùng thứ tự như trong Ubuntu. Chỉ thử mã `404`
+sau khi A hủy chia sẻ `hello.txt`.
+
+```powershell
+$vmIp = Read-Host 'IPv4 cua VM'
+Test-NetConnection -ComputerName $vmIp -Port 9000
+Test-NetConnection -ComputerName $vmIp -Port 9001
+python tools/protocol_test.py server --host $vmIp --port 9000
+python tools/protocol_test.py peer --host $vmIp --port 9001 --id 20 --file hello.txt
+python tools/protocol_test.py peer --host $vmIp --port 9001 --id 21 --file hello.txt --expect-status 409
+python tools/protocol_test.py peer --host $vmIp --port 9001 --id 20 --file hello.txt --expect-status 404
+```
+
+Test server tạo một tài khoản ứng dụng tên ngẫu nhiên trong database.
+Test peer kiểm tra các frame và in kích thước cùng SHA-256. Thêm `--expected`
+kèm đường dẫn tới bản sao file nguồn nếu muốn đối chiếu nội dung tải được.
+Mỗi client đang chạy cần file ID và cổng peer riêng. Xem tùy chọn bằng
+`./server --help` và `./client --help`.
 
 Nếu thầy viết test program riêng, xem [PROTOCOL.vi.md](PROTOCOL.vi.md).
 Giữ socket control của client chia sẻ mở sau SHARE, đọc đủ số dòng SEARCH

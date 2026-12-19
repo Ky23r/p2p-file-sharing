@@ -18,7 +18,7 @@ sequenceDiagram
     participant B as Client tải file
     A->>S: HELLO, REGISTER nếu cần, LOGIN
     B->>S: HELLO, LOGIN
-    A->>S: SHARE filename
+    A->>S: SHARE id filename
     B->>S: SEARCH filename
     S-->>B: 200 count và các dòng endpoint
     B->>A: GET owner-id filename qua kết nối TCP riêng

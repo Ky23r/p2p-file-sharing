@@ -59,6 +59,10 @@ inside the indicated client.
 | 6 | A: `unshare hello.txt`; B: `search hello.txt` | `Unshared`, then `Found 0` |
 | 7 | A: `logout`; B: `search empty.bin` | `Found 0`. Log A in again to republish the saved share |
 
+If you also run the [TCP tests](#test-over-tcp), run the successful `GET`
+and the wrong-ID check after step 1 and before step 6. Run the `404` check
+immediately after step 6, with A still logged in.
+
 Compare the downloaded bytes from a shell.
 
 ```sh
@@ -67,34 +71,85 @@ cmp .demo/source/empty.bin .demo/b/downloads/empty.bin
 cmp '.demo/source/sample +%.bin' '.demo/b/downloads/sample +%.bin'
 ```
 
-Use `quit` to exit the clients and Ctrl+C to stop the server. Keep old
-downloads in another directory if repeating the demo with the same filenames.
+Use `quit` to exit the clients and Ctrl+C to stop the server when the checks
+are complete. Keep old downloads in another directory if repeating the demo
+with the same filenames.
+
+### Verify automatic client IDs
+
+With the demo server running, open another Ubuntu shell in the project
+directory. Run the commands below in order. Record the client ID printed
+at startup and enter `quit` after each launch.
+
+```sh
+id_dir=$(mktemp -d)
+./client --config "$id_dir/a.id" --index "$id_dir/a.index" --peer-port 9011
+./client --config "$id_dir/b.id" --index "$id_dir/b.index" --peer-port 9012
+./client --config "$id_dir/a.id" --index "$id_dir/a.index" --peer-port 9011
+```
+
+The first two launches generate and save an ID in each new config file.
+Compare those IDs and check that the third launch reuses the first ID.
 
 ## Test over TCP
 
-Keep the demo server running, and keep A logged in with `hello.txt` shared.
+Leave the demo server and A running. Run the first three commands after
+A shares `hello.txt`. After A runs `unshare hello.txt`, run the last command
+before logging A out.
+
+### From the Ubuntu VM
 
 ```sh
 python3 tools/protocol_test.py server --host 127.0.0.1 --port 9000
 python3 tools/protocol_test.py peer --host 127.0.0.1 --port 9001 \
   --id 20 --file hello.txt --expected .demo/source/hello.txt
+python3 tools/protocol_test.py peer --host 127.0.0.1 --port 9001 \
+  --id 21 --file hello.txt --expect-status 409
+python3 tools/protocol_test.py peer --host 127.0.0.1 --port 9001 \
+  --id 20 --file hello.txt --expect-status 404
 ```
 
-For host tests, run `ip -4 addr` in Ubuntu and use the VM IPv4 address instead
-of `127.0.0.1`. Run the Python script from the source package on the host. On
-Windows, use `python` and omit `--expected` if the reference file is unavailable.
-The server probe creates one randomly named application account in the
-server's database. The peer probe validates file frames and reports size and
-SHA-256. With `--expected`, it compares the received file to the reference.
-Try `--id 21 --expect-status 409` for the wrong owner or
-`--id 20 --expect-status 404` after A unshares the file.
+### From the Windows host or another LAN machine
 
-The demo server listens on all guest IPv4 interfaces. NAT allows the VMware
-host to reach the VM. For a separate physical LAN machine, use a reachable
-bridged network or map the required ports. The server records the IPv4 source
-of each peer's control connection. The requested uploader's peer port must
-also be reachable from the downloader. Each running client needs a distinct
-ID file and peer port. Use `./server --help` and `./client --help` for options.
+In Ubuntu, run `ip -4 addr` and use the VM's IPv4 address on the network
+reachable from the test machine. For VMware NAT, the Windows host needs a
+working connection to the VM's virtual network, normally VMnet8. For a
+separate LAN machine, use Bridged if the LAN permits it and check that the
+VM is reachable. With NAT port forwarding, a direct TCP probe can use the
+mapped host address and port. A full `SEARCH` and `GET` test also requires
+the peer endpoint returned by `SEARCH` to be reachable from the downloader.
+
+`SEARCH` returns the IPv4 source address of the uploader's control
+connection. The default demo A connects over `127.0.0.1`, so its `SEARCH`
+entry contains `127.0.0.1` even when the downloader is outside the VM. For
+an external test that uses the returned endpoint, start A in Ubuntu with
+the VM address before logging in and sharing. Quit any existing A first.
+
+```sh
+read -r -p 'VM IPv4 address: ' vm_ip
+SERVER_IP="$vm_ip" bash scripts/demo.sh a
+```
+
+On Windows, open PowerShell in the extracted source directory. With the
+server and A running, check that both ports show `TcpTestSucceeded : True`.
+Run the Python probes in the same order as for Ubuntu. The `404` check goes
+after A unshares `hello.txt`.
+
+```powershell
+$vmIp = Read-Host 'VM IPv4 address'
+Test-NetConnection -ComputerName $vmIp -Port 9000
+Test-NetConnection -ComputerName $vmIp -Port 9001
+python tools/protocol_test.py server --host $vmIp --port 9000
+python tools/protocol_test.py peer --host $vmIp --port 9001 --id 20 --file hello.txt
+python tools/protocol_test.py peer --host $vmIp --port 9001 --id 21 --file hello.txt --expect-status 409
+python tools/protocol_test.py peer --host $vmIp --port 9001 --id 20 --file hello.txt --expect-status 404
+```
+
+The server probe creates one randomly named application account in the
+server's database. The peer probe validates frames and reports size and
+SHA-256. Add `--expected` with a local copy of the source file to compare
+the received content. Each running client needs a distinct ID file and
+peer port. Use `./server --help` and `./client --help` for options.
 
 For an instructor-written harness, use [PROTOCOL.md](PROTOCOL.md). Keep the
 owner's control socket open after SHARE, read the advertised number of SEARCH
