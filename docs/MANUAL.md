@@ -175,3 +175,13 @@ For an instructor-written harness, use [PROTOCOL.md](PROTOCOL.md). Keep the
 owner's control socket open after SHARE, read the advertised number of SEARCH
 rows, then open a separate socket to the selected peer. Read binary payloads
 by length. `READY` is printed on the server console. TCP sends no greeting.
+
+## Recovering after a file is moved or edited
+
+- If the client warns that it cannot verify `index.txt`, check the catalog
+  and restart the client. Login still works, but automatic sharing is skipped.
+- Stop the server before moving the account database. If it detects a missing
+  or replaced database, `REGISTER` and `LOGIN` return `500`. Restore the
+  intended database at the configured path before restarting the server.
+- You can rename the service log while the server runs. The next event
+  opens the configured log path again.

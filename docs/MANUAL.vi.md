@@ -170,3 +170,14 @@ Nếu thầy viết test program riêng, xem [PROTOCOL.vi.md](PROTOCOL.vi.md).
 Giữ socket control của client chia sẻ mở sau SHARE, đọc đủ số dòng SEARCH
 đã báo, rồi mở socket riêng tới peer được chọn. Đọc payload nhị phân theo
 độ dài. `READY` xuất hiện trên console server. TCP không gửi lời chào.
+
+## Khôi phục sau khi di chuyển hoặc chỉnh sửa file
+
+- Nếu client cảnh báo không xác minh được `index.txt`, hãy kiểm tra danh mục
+  và khởi động lại client. Bạn vẫn đăng nhập được nhưng client sẽ bỏ qua
+  bước tự chia sẻ lại.
+- Dừng server trước khi di chuyển file tài khoản. Khi phát hiện file bị mất
+  hoặc bị thay thế, server trả `500` cho `REGISTER` và `LOGIN`. Hãy khôi phục
+  đúng file tại đường dẫn đã cấu hình rồi khởi động lại server.
+- Có thể đổi tên file log khi server đang chạy. Server sẽ mở lại đường dẫn
+  log đã cấu hình khi ghi sự kiện tiếp theo.
