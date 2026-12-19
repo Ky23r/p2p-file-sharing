@@ -1,5 +1,6 @@
 """Exercise cancellation through real terminals, transfers, and peer workers."""
 
+import errno
 import os
 from pathlib import Path
 import pty
@@ -153,13 +154,15 @@ class ClientSignalTests(unittest.TestCase):
             status = client.process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self.fail(f"Client did not stop promptly after {signal.Signals(signum).name}")
-        self.assertEqual(status, 128 + signum)
+        self.assertEqual(status, -signum if signum == signal.SIGKILL else 128 + signum)
         self.assertEqual(termios.tcgetattr(client.child_tty)[3] & termios.ECHO,
                          client.original_echo, "Cancellation changed terminal echo")
 
     def cancel_stalled_download(self, signum):
         client = self.client()
         client.login()
+        unrelated = client.directory / ".p2p-download-0000000000000000"
+        unrelated.write_bytes(b"another download")
         peer = StalledPeer()
         self.addCleanup(peer.close)
         filename = "cancelled.bin"
@@ -171,10 +174,13 @@ class ClientSignalTests(unittest.TestCase):
         self.assertTrue(peer.sent.wait(timeout=3), f"Peer never sent a partial body: {peer.error!r}")
         self.assertEqual(peer.request, f"GET 90 {filename}\r\n".encode())
 
+        # A partial download may have no directory entry. Wait for the first
+        # frame to reach the client's open file before interrupting it.
+        descriptors = Path(f"/proc/{client.process.pid}/fd")
         deadline = time.monotonic() + 3
         while True:
-            partials = list(client.directory.glob(".p2p-download-*"))
-            if len(partials) == 1 and partials[0].read_bytes() == b"abc":
+            if any(fd.is_file() and fd.stat().st_size == 3 and fd.read_bytes() == b"abc"
+                   for fd in descriptors.iterdir()):
                 break
             if time.monotonic() >= deadline:
                 self.fail(f"Client never saved the partial download: {client.output!r}")
@@ -185,8 +191,8 @@ class ClientSignalTests(unittest.TestCase):
         self.assert_signal_exit(client, signum)
 
         self.assertFalse((client.directory / filename).exists(), "Cancellation published an incomplete file")
-        self.assertEqual(list(client.directory.glob(".p2p-download-*")), [],
-                         "Cancellation left a partial download on disk")
+        self.assertEqual(list(client.directory.glob(".p2p-download-*")), [unrelated])
+        self.assertEqual(unrelated.read_bytes(), b"another download")
         with self.server.lock:
             self.assertFalse(any(line.startswith(b"REPORT ") for line in self.server.requests),
                              "Local cancellation must not report a peer failure")
@@ -196,6 +202,17 @@ class ClientSignalTests(unittest.TestCase):
 
     def test_sigterm_removes_partial_stalled_download(self):
         self.cancel_stalled_download(signal.SIGTERM)
+
+    @unittest.skipUnless(hasattr(os, "O_TMPFILE"), "requires anonymous temporary files")
+    def test_sigkill_leaves_no_partial_on_anonymous_downloads(self):
+        try:
+            fd = os.open(self.directory, os.O_TMPFILE | os.O_WRONLY, 0o600)
+        except OSError as error:
+            if error.errno in (errno.EOPNOTSUPP, errno.EISDIR, errno.EINVAL):
+                self.skipTest("filesystem does not support O_TMPFILE")
+            raise
+        os.close(fd)
+        self.cancel_stalled_download(signal.SIGKILL)
 
     def test_signals_stop_idle_client_with_partial_peer_requests(self):
         for signum in (signal.SIGINT, signal.SIGTERM):
