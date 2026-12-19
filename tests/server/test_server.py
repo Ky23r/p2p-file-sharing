@@ -189,6 +189,45 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(server.accounts.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(server.accounts.parent.stat().st_mode), 0o700)
 
+    def test_failed_bind_logs_failure_instead_of_start(self):
+        server = self.start()
+        log = self.directory / "second.log"
+        result = subprocess.run([str(BINARY), "--port", str(server.port),
+                                 "--accounts", "second.db", "--log", str(log)],
+                                cwd=self.directory, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn(b"READY", result.stdout)
+        events = [line.split()[1] for line in log.read_text().splitlines()]
+        self.assertIn("START_FAILED", events)
+        self.assertNotIn("START", events)
+        server.stop()
+        normal = self.directory / "accounts.db.log"
+        self.assertEqual([line.split()[1] for line in normal.read_text().splitlines()],
+                         ["START", "STOP"])
+
+    def test_write_only_log_recovers_incomplete_last_line(self):
+        log = self.directory / "service.log"
+        log.write_bytes(b"partial entry")
+        log.chmod(0o200)
+        server = self.start(log=log)
+        server.stop()
+        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+        self.assertEqual(log.read_text().splitlines()[0], "partial entry")
+        self.assertIn(" START ", log.read_text().splitlines()[1])
+
+    def test_log_rotation_records_next_request_at_current_path(self):
+        log = self.directory / "service.log"
+        server = self.start(log=log)
+        with server.connect() as client:
+            self.assertEqual(client.command("HELLO 20 9020"), b"200")
+            rotated = log.rename(self.directory / "service.log.1")
+            original = rotated.read_bytes()
+            log.touch()
+            self.assertEqual(client.command("LOGOUT"), b"401")
+            self.assertIn("command=LOGOUT result=401", log.read_text())
+            self.assertEqual(rotated.read_bytes(), original)
+            self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+
     def test_startup_and_simultaneous_connections(self):
         server = self.start()
         with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
@@ -439,6 +478,27 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(client.command("LOGOUT"), b"200")
             self.login(client, "bobby")
 
+    def test_registration_rejects_renamed_or_replaced_account_store(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                path = self.directory / ("replaced.db" if replace else "renamed.db")
+                server = self.start(accounts=path)
+                with server.connect() as client:
+                    self.assertEqual(client.command("HELLO 20 9020"), b"200")
+                    self.register(client)
+                    original = path.read_bytes()
+                    backup = path.rename(path.with_suffix(".bak"))
+                    if replace:
+                        path.write_bytes(original)
+                    self.assertEqual(client.command(f"REGISTER bob {PASSWORD}"), b"500")
+                    self.assertEqual(client.command(f"LOGIN alice {PASSWORD}"), b"500")
+                    self.assertEqual(backup.read_bytes(), original)
+                    if replace:
+                        self.assertEqual(path.read_bytes(), original)
+                    else:
+                        self.assertFalse(path.exists())
+                server.stop()
+
     def test_corrupted_account_storage_fails_closed(self):
         server = self.start()
         with server.connect() as client:
@@ -482,19 +542,6 @@ class ServerTests(unittest.TestCase):
             os.utime(server.accounts, ns=(saved.st_atime_ns, saved.st_mtime_ns))
             self.assertEqual(client.command("HELLO 10 9001"), b"200")
             self.assertEqual(client.command("LOGIN alice " + PASSWORD), b"500")
-
-    def test_occupied_server_port_does_not_log_a_start_or_stop(self):
-        log = self.directory / "server.log"
-        with socket.socket() as occupied:
-            occupied.bind(("127.0.0.1", 0))
-            occupied.listen(1)
-            result = subprocess.run([str(BINARY), "--port", str(occupied.getsockname()[1]),
-                                     "--accounts", str(self.directory / "accounts.db"), "--log", str(log)],
-                                    cwd=self.directory, capture_output=True, timeout=10)
-        self.assertEqual(result.returncode, 1)
-        self.assertNotIn(b"READY", result.stdout)
-        self.assertIn(b"listen", result.stderr)
-        self.assertTrue(not log.exists() or log.read_bytes() == b"")
 
     def test_account_lock_and_unsafe_paths(self):
         server = self.start()

@@ -881,6 +881,35 @@ class ClientFileTests(unittest.TestCase):
         self.assertEqual(self.peer_get(client, "one.bin"), b"404\r\n")
         self.assertEqual(self.peer_get(client, "two.bin"), single_frame_reply(b"two"))
 
+    def test_relogin_does_not_republish_a_stale_catalog(self):
+        client = self.client()
+        client.login()
+        self.share(client, "one.bin", b"one")
+        client.send("logout")
+        client.expect("Logged out")
+        catalog = client.directory / "index.txt"
+        catalog.write_bytes(b"")
+
+        client.login()
+        client.send("search one.bin")
+        self.assertEqual(client.search_results(), [])
+        with self.server.lock:
+            self.assertEqual(self.server.requests.count(b"SHARE 1 one.bin\r\n"), 1)
+        self.assertEqual(self.peer_get(client, "one.bin"), b"404\r\n")
+        self.assertEqual(catalog.read_bytes(), b"")
+
+    def test_deleted_lock_does_not_allow_a_second_catalog_writer(self):
+        client = self.client()
+        client.login()
+        self.share(client, "one.bin", b"one")
+        (client.directory / "index.txt.lock").unlink()
+        second = subprocess.run(
+            [str(BINARY), "--port", str(self.server.port), "--peer-port", str(free_port())],
+            cwd=client.directory, input="quit\n", text=True, capture_output=True, timeout=5)
+        self.assertEqual(second.returncode, 1)
+        self.assertIn("index.txt", second.stderr)
+        self.assertEqual(self.peer_get(client, "one.bin"), single_frame_reply(b"one"))
+
     def test_same_size_catalog_edit_does_not_get_overwritten_by_unshare(self):
         client = self.client()
         client.login()

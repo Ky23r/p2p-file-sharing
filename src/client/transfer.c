@@ -27,18 +27,20 @@ static const char download_temp_prefix[] = ".p2p-download-";
 /**
  * @brief Creates a unique temporary destination in the download directory.
  * @param directory Open directory descriptor.
- * @param[out] name Name of the temporary file on success.
+ * @param[out] name Empty for an anonymous file, otherwise the name to unlink.
  * @return An owned file descriptor, or -1 with errno set.
  */
 static int open_temporary_download(int directory, char name[DOWNLOAD_TEMP_NAME_CAP])
 {
-    /* An unnamed file disappears automatically even if the client is killed. */
-    int unnamed = openat(directory, ".", O_WRONLY | O_TMPFILE | O_CLOEXEC, 0600);
-    if (unnamed >= 0)
-        return unnamed;
+    /* Linux drops the unfinished file even if the receiver is killed. */
+    name[0] = '\0';
+    int anonymous = openat(directory, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+    if (anonymous >= 0)
+        return anonymous;
     if (errno != EOPNOTSUPP && errno != EISDIR && errno != EINVAL && errno != ENOENT)
         return -1;
 
+    /* Some filesystems only support named temporary files. */
     for (unsigned attempt = 0; attempt < DOWNLOAD_TEMP_ATTEMPTS; ++attempt) {
         unsigned char random[DOWNLOAD_TEMP_RANDOM_BYTES];
         if (RAND_bytes(random, sizeof(random)) != 1) {
@@ -260,10 +262,10 @@ enum download_result download_file(const FileSearchResult *result, const char *n
         if (closed != 0 || linkat(directory_fd, temporary, directory_fd, name, 0) != 0)
             goto finish;
     } else {
-        /* Resolve our own anonymous descriptor without needing AT_EMPTY_PATH privileges. */
-        char descriptor[64];
-        snprintf(descriptor, sizeof(descriptor), "/proc/self/fd/%d", output_fd);
-        if (linkat(AT_FDCWD, descriptor, directory_fd, name, AT_SYMLINK_FOLLOW) != 0)
+        /* Link the still-open inode without replacing an existing destination. */
+        char path[48];
+        snprintf(path, sizeof(path), "/proc/self/fd/%d", output_fd);
+        if (linkat(AT_FDCWD, path, directory_fd, name, AT_SYMLINK_FOLLOW) != 0)
             goto finish;
     }
     outcome = DOWNLOAD_OK;

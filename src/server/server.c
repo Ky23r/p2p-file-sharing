@@ -556,7 +556,7 @@ int main(int argc, char **argv)
             log_path = default_log;
         }
     }
-    if (log_path == NULL || service_log_init(&server.log, log_path, server.auth.fd) != 0) {
+    if (log_path == NULL || service_log_init(&server.log, log_path) != 0) {
         perror("service log");
         free(default_log);
         session_manager_destroy(&server.sessions);
@@ -567,12 +567,16 @@ int main(int argc, char **argv)
     int listener = open_listener(&address);
     int result = -1;
     bool started = false;
-    if (listener < 0)
+    if (listener < 0) {
+        service_log_write(&server.log, "START_FAILED bind=%s port=%u errno=%d", ip, port, errno);
         perror("listen");
-    else {
+    } else {
         result = run_server(listener, &server, ip, port, &started);
-        if (result != 0)
+        if (result != 0) {
+            if (!started)
+                service_log_write(&server.log, "START_FAILED bind=%s port=%u errno=%d", ip, port, errno);
             perror("server loop");
+        }
         close(listener);
     }
     session_shutdown(&server.sessions);

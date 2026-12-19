@@ -14,8 +14,8 @@ typedef struct {
     pthread_mutex_t mutex;
     int fd;
     char *path;
-    dev_t device, account_device;
-    ino_t inode, account_inode;
+    dev_t device;
+    ino_t inode;
     bool partial_line;
     bool write_failed;
 } ServiceLog;
@@ -24,12 +24,11 @@ typedef struct {
  * @brief Opens and validates the service log.
  * @param[out] log Log state initialized on success.
  * @param path Service log path.
- * @param account_fd Open account store, whose inode must never be used as a log.
  * @return 0 on success or -1 with errno set.
  * @note Opens a mode 0600 append-only file. Initialize before starting
  * workers.
  */
-int service_log_init(ServiceLog *log, const char *path, int account_fd);
+int service_log_init(ServiceLog *log, const char *path);
 
 /**
  * @brief Attempts to append one timestamped record without changing errno.

@@ -322,11 +322,12 @@ class ClientServerIntegrationTests(unittest.TestCase):
         rows = [self.expected_row(name)]
         self.assertEqual(self.search(self.viewer, name), rows)
 
-        # A typo in another directory must not affect a valid share.
+        # A typo must not withdraw a healthy share, even if its parent is missing.
         (self.owner.directory / "other").mkdir()
-        self.owner.send("share other/" + name + "\nshares")
-        self.owner.expect(name + " (shared)")
-        self.assertEqual(self.search(self.viewer, name), rows)
+        for folder in ("other", "missing"):
+            self.owner.send(f"share {folder}/{name}\nshares")
+            self.owner.expect(name + " (shared)")
+            self.assertEqual(self.search(self.viewer, name), rows)
         self.download_current(name, b"original")
 
         (self.owner.directory / name).unlink()
@@ -342,6 +343,37 @@ class ClientServerIntegrationTests(unittest.TestCase):
         self.assertEqual(self.search(self.viewer, name), rows)
         (self.viewer.directory / name).unlink()
         self.download_current(name, b"restored")
+
+    def assert_reshare_withdraws_before_download(self, path):
+        name = Path(path).name
+        catalog = self.owner.directory / "index.txt"
+        saved = catalog.read_bytes()
+        self.owner.send(f"share {path}\nshares")
+        self.owner.expect(name + " (pending)")
+        self.assertEqual(self.search(self.viewer, name), [])
+        self.assertEqual(catalog.read_bytes(), saved)
+
+    def test_reshare_after_parent_directory_move(self):
+        folder = self.owner.directory / "source"
+        folder.mkdir()
+        self.share("source/notes.txt", b"original")
+        folder.rename(self.owner.directory / "moved")
+        self.assert_reshare_withdraws_before_download("source/notes.txt")
+
+    def test_reshare_after_source_becomes_directory(self):
+        self.share("notes.txt", b"original")
+        source = self.owner.directory / "notes.txt"
+        source.unlink()
+        source.mkdir()
+        self.assert_reshare_withdraws_before_download("notes.txt")
+
+    def test_reshare_after_losing_read_access(self):
+        self.share("notes.txt", b"original")
+        source = self.owner.directory / "notes.txt"
+        source.chmod(0)
+        if os.access(source, os.R_OK):
+            self.skipTest("current user can still read a mode 000 file")
+        self.assert_reshare_withdraws_before_download("notes.txt")
 
     def test_source_read_failure_prevents_publication(self):
         # Linux exposes this as a regular file, but offset zero is unmapped.

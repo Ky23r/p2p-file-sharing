@@ -1,5 +1,6 @@
 """Exercise cancellation through real terminals, transfers, and peer workers."""
 
+import errno
 import os
 from pathlib import Path
 import pty
@@ -160,6 +161,8 @@ class ClientSignalTests(unittest.TestCase):
     def cancel_stalled_download(self, signum):
         client = self.client()
         client.login()
+        unrelated = client.directory / ".p2p-download-0000000000000000"
+        unrelated.write_bytes(b"another download")
         peer = StalledPeer()
         self.addCleanup(peer.close)
         filename = "cancelled.bin"
@@ -192,15 +195,16 @@ class ClientSignalTests(unittest.TestCase):
         self.assertFalse((client.directory / filename).exists())
 
         if signum == signal.SIGKILL:
-            self.assertEqual(list(client.directory.glob(".p2p-download-*")), [])
+            self.assertEqual(list(client.directory.glob(".p2p-download-*")), [unrelated])
             client.process.kill()
             self.assertEqual(client.process.wait(timeout=5), -signal.SIGKILL)
         else:
             self.assert_signal_exit(client, signum)
 
         self.assertFalse((client.directory / filename).exists(), "Cancellation published an incomplete file")
-        self.assertEqual(list(client.directory.glob(".p2p-download-*")), [],
+        self.assertEqual(list(client.directory.glob(".p2p-download-*")), [unrelated],
                          "Cancellation left a partial download on disk")
+        self.assertEqual(unrelated.read_bytes(), b"another download")
         with self.server.lock:
             self.assertFalse(any(line.startswith(b"REPORT ") for line in self.server.requests),
                              "Local cancellation must not report a peer failure")
@@ -215,7 +219,9 @@ class ClientSignalTests(unittest.TestCase):
         try:
             fd = os.open(self.directory, os.O_TMPFILE | os.O_WRONLY, 0o600)
         except OSError as error:
-            self.skipTest(f"test directory does not support unnamed files: {error}")
+            if error.errno in (errno.EOPNOTSUPP, errno.EISDIR, errno.EINVAL, errno.ENOENT):
+                self.skipTest(f"test directory does not support unnamed files: {error}")
+            raise
         os.close(fd)
         self.cancel_stalled_download(signal.SIGKILL)
 
